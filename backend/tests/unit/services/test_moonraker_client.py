@@ -26,6 +26,17 @@ def _status(state="standby", progress=0.0, filename="", duration=0.0):
     }
 
 
+def _status_sequence(replies):
+    """Handler that serves successive status replies and an empty object list (no features)."""
+
+    def handler(request):
+        if request.url.path == "/printer/objects/list":
+            return httpx.Response(200, json={"result": {"objects": []}})
+        return httpx.Response(200, json=next(replies))
+
+    return handler
+
+
 def _client(handler, **kw):
     return MoonrakerClient("10.0.0.5", api_key="k", transport=httpx.MockTransport(handler), **kw)
 
@@ -56,7 +67,7 @@ def test_transitions_fire_callbacks():
     replies = iter([_status("standby"), _status("printing", 0.1, "a.gcode", 10), _status("complete", 1.0, "a.gcode", 99)])
     started, done = [], []
     c = _client(
-        lambda r: httpx.Response(200, json=next(replies)),
+        _status_sequence(replies),
         on_print_start=started.append,
         on_print_complete=done.append,
     )
@@ -69,7 +80,7 @@ def test_transitions_fire_callbacks():
 def test_pause_resume_does_not_refire_start():
     replies = iter([_status("printing"), _status("paused"), _status("printing")])
     started = []
-    c = _client(lambda r: httpx.Response(200, json=next(replies)), on_print_start=started.append)
+    c = _client(_status_sequence(replies), on_print_start=started.append)
     for _ in range(3):
         c.poll_once()
     assert len(started) == 1

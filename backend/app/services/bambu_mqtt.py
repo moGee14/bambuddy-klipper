@@ -1558,6 +1558,10 @@ class PrinterState:
     big_fan1_speed: int | None = None  # Auxiliary fan
     big_fan2_speed: int | None = None  # Chamber/exhaust fan
     heatbreak_fan_speed: int | None = None  # Hotend heatbreak fan
+    # Klipper printers only (left at their defaults on Bambu): speed factor in percent
+    # (M220 / gcode_move.speed_factor) and the detected feature set the card gates its controls on.
+    speed_percent: int | None = None
+    backend_features: dict = field(default_factory=dict)
     # Left auxiliary part cooling fan (optional accessory on P2S/X2D). Reported ONLY
     # via device.airduct.parts (decoded part id 10 = FAN_REMOTE_COOLING_1 in Bambu
     # Studio's AIR_FUN enum) — the firmware does NOT mirror it into any flat

@@ -91,15 +91,22 @@ async def test_delete_klipper_printer_via_api(async_client, klipper_printer):
 
 @pytest.mark.asyncio
 async def test_bambu_only_feature_answers_501_not_500(async_client, klipper_printer):
-    r = await async_client.post(f"/api/v1/printers/{klipper_printer.id}/chamber-light?on=true")
+    r = await async_client.post(f"/api/v1/printers/{klipper_printer.id}/hms/clear")
     assert r.status_code == 501, r.text
     assert "not supported for Klipper" in r.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_light_without_light_object_answers_501(async_client, klipper_printer):
+    r = await async_client.post(f"/api/v1/printers/{klipper_printer.id}/chamber-light?on=true")
+    assert r.status_code == 501, r.text
+    assert "light" in r.json()["detail"].lower()
 
 
 def test_optional_attribute_probes_still_work(klipper_printer):
     client = printer_manager.get_client(klipper_printer.id)
     assert getattr(client, "no_such_bambu_field", "fallback") == "fallback"
-    assert not hasattr(client, "set_chamber_light")
+    assert not hasattr(client, "set_airduct_mode")  # Bambu-only
 
 
 @pytest.mark.asyncio

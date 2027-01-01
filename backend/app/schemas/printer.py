@@ -117,6 +117,8 @@ class PrinterBase(BaseModel):
     # Klipper: port of the Moonraker-compatible endpoint Bambuddy offers to slicers.
     gateway_port: int | None = Field(default=None, ge=1024, le=65535)
     gateway_mode: Literal["forward", "review", "queue"] = "forward"
+    # Klipper: Klipper object that is the chamber light, e.g. "output_pin chamber_light" (null = detect)
+    klipper_light_object: str | None = Field(default=None, max_length=100)
 
     @field_validator("serial_number")
     @classmethod
@@ -204,6 +206,7 @@ class PrinterUpdate(IgnoresNullForRequiredColumns):
     gateway_port: int | None = Field(default=None, ge=1024, le=65535)
     gateway_api_key: str | None = Field(default=None, max_length=64)
     gateway_mode: Literal["forward", "review", "queue"] | None = None
+    klipper_light_object: str | None = Field(default=None, max_length=100)
     model: str | None = None
     location: str | None = None
     _location = field_validator("location")(normalize_location_name)
@@ -739,6 +742,11 @@ class PrinterStatus(BaseModel):
     airduct_mode: int = 0
     # Print speed level (1=silent, 2=standard, 3=sport, 4=ludicrous)
     speed_level: int = 2
+    # Klipper: speed factor in percent; null on Bambu printers
+    speed_percent: int | None = None
+    # Printer protocol and, for Klipper, what the printer can do (light, exclude_object, ...)
+    backend_type: str = "bambu"
+    features: dict = {}
     # Chamber light on/off
     chamber_light: bool = False
     # Active extruder for dual nozzle (0=right, 1=left)

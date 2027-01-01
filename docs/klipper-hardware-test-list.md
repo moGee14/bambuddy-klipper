@@ -27,5 +27,16 @@ each line (OrcaSlicer `main`, QIDI's published config). Tick each item on the re
 - [ ] Polar Cooler: Orca's live status uses `notify_proc_stat_update` -> `printing.polar_cooler` (from Orca PR #18638); Bambuddy does not read or control it yet.
 - [ ] Gateway whitelist: anything the Orca agent needs that is refused with 403 (look at Bambuddy's log) must be added to `moonraker_gateway/passthrough.py` deliberately.
 
+## Printer card controls (SV08 Max, Plus5)
+Checked against `scripts/klipper_simulator.py`, not against real printers.
+- [ ] Light: `GET /printer/objects/list` on the printer shows which light object exists (`output_pin ...`, `led ...`, `neopixel ...`). Auto-detection picks a single match by type and name (light / lamp / led / illum / chamber); with several candidates the card shows a grey light button that opens the edit dialog, where the object name is set (field "Light object").
+- [ ] Light on/off really switches the lamp. For `led`/`neopixel` Bambuddy sends `SET_LED ... WHITE=1`; RGB-only strips may need other channels (report, then adapt `light_gcode` in `moonraker/features.py`). For `output_pin` it sends `SET_PIN PIN=... VALUE=...`; PWM lights with a `scale` other than 1 or lights behind a macro may need a different value.
+- [ ] Skip objects needs `[exclude_object]` in printer.cfg and "Label objects" enabled in Orca's print settings; without labels Bambuddy sees no objects and the button stays disabled. `EXCLUDE_OBJECT NAME=...` works on the printer and the skipped object drops out.
+- [ ] Speed: M220 percent is applied (`gcode_move.speed_factor`), card shows the current percent; 50-200 % presets.
+- [ ] Fan: part-cooling fan only (`[fan]`, M106/M107). Extra fans (`fan_generic`, `heater_fan`, chamber fans) are not offered.
+- [ ] Nozzle and bed targets (M104 / M140) work from the card. No chamber temperature or control for Klipper.
+- [ ] Jogging: Klipper refuses Z moves and extrusion when not homed or cold ("Must home axis first", "Extrude below minimum temp"); Bambuddy currently returns these as a generic error toast.
+- [ ] Bambu-only controls (AMS, drying, air duct, plate detection, MQTT debug, diagnostics, firmware check) are not shown on Klipper cards.
+
 ## Not covered
 - Creality CFS and Anycubic ACE (no device available); QIDI Box control (load/unload) from Bambuddy.

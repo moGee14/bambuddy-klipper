@@ -522,6 +522,8 @@ export interface Printer {
   backend_port?: number | null;
   gateway_port?: number | null;
   gateway_mode?: 'forward' | 'review' | 'queue';
+  // Klipper: name of the Klipper object that switches the chamber light (null = auto-detect).
+  klipper_light_object?: string | null;
   // Optional because the backend only returns access_code when the caller has
   // PRINTERS_UPDATE — Admin / Operator JWTs or auth-disabled mode. Viewers and
   // API keys receive a Printer without this field.
@@ -857,6 +859,19 @@ export interface PrinterStatus {
   airduct_mode: number;
   // Print speed level (1=silent, 2=standard, 3=sport, 4=ludicrous)
   speed_level: number;
+  // Klipper: speed factor in percent (M220 / gcode_move.speed_factor); null for Bambu printers.
+  speed_percent?: number | null;
+  backend_type?: 'bambu' | 'klipper';
+  // Klipper: what the printer actually offers, detected from Moonraker's object list.
+  // Empty object for Bambu printers and until Klipper's object list has been read.
+  features?: {
+    light?: string | null;  // Klipper object name, e.g. "output_pin chamber_light"
+    light_candidates?: string[];  // every light-capable object found
+    exclude_object?: boolean;
+    part_fan?: boolean;
+    heated_bed?: boolean;
+    chamber_sensor?: boolean;
+  } | null;
   // Chamber light on/off
   chamber_light: boolean;
   // Active extruder for dual nozzle (0=right, 1=left)
@@ -977,6 +992,8 @@ export interface PrinterCreate {
   gateway_port?: number;
   gateway_api_key?: string;
   gateway_mode?: 'forward' | 'review' | 'queue';
+  // Klipper: object name for the light; null clears the override and falls back to auto-detection.
+  klipper_light_object?: string | null;
   model?: string;
   location?: string | null;
   auto_archive?: boolean;
@@ -6220,10 +6237,12 @@ export const api = {
     request<{ user_id?: number; username?: string }>(`/printers/${printerId}/current-print-user`),
 
   // Print Speed Control
-  setPrintSpeed: (printerId: number, mode: number) =>
-    request<{ success: boolean; message: string }>(`/printers/${printerId}/print-speed?mode=${mode}`, {
-      method: 'POST',
-    }),
+  // Bambu printers take a level (mode 1-4); Klipper printers a speed factor in percent.
+  setPrintSpeed: (printerId: number, speed: number | { percent: number }) =>
+    request<{ success: boolean; message: string }>(
+      `/printers/${printerId}/print-speed?${typeof speed === 'number' ? `mode=${speed}` : `percent=${speed.percent}`}`,
+      { method: 'POST' }
+    ),
 
   setNozzleTemperature: (printerId: number, target: number, nozzle: number = 0) =>
     request<{ success: boolean; message: string }>(

@@ -1014,6 +1014,7 @@ class PrinterManager:
             host=printer.ip_address,
             port=printer.backend_port or 7125,
             api_key=printer.access_code or None,
+            light_object=getattr(printer, "klipper_light_object", None),
             on_state_change=on_state_change,
             on_print_start=on_print_start,
             on_print_complete=on_print_complete,
@@ -2013,6 +2014,8 @@ def printer_state_to_dict(
         "active_extruder": state.active_extruder,
         # Print speed mode (1=silent, 2=standard, 3=sport, 4=ludicrous)
         "speed_level": state.speed_level,
+        "speed_percent": getattr(state, "speed_percent", None),
+        "features": getattr(state, "backend_features", {}),
         # Switched on the printer's screen too; REST-only, the card showed the
         # old mode until the next poll (PSF-4).
         "airduct_mode": state.airduct_mode,

@@ -2275,6 +2275,9 @@ function ScheduledDryingBanner({ printerId, dryingActive, timeFormat }: { printe
   );
 }
 
+// Speed factors offered for Klipper printers (M220, percent of the sliced speed).
+const KLIPPER_SPEED_PERCENTS = [50, 75, 100, 125, 150, 200] as const;
+
 function PrinterCard({
   printer,
   hideIfDisconnected,
@@ -2401,6 +2404,10 @@ function PrinterCard({
   const [bedJogStep, setBedJogStep] = useState<number>(10);
   const [showResumeConfirm, setShowResumeConfirm] = useState(false);
   const [showSkipObjectsModal, setShowSkipObjectsModal] = useState(false);
+  // Klipper printers only offer what Moonraker can do. Bambu-only controls
+  // (AMS, drying, air duct, plate detection, MQTT debug, ...) are not rendered
+  // for them rather than shown and failing with an error toast.
+  const isKlipper = printer.backend_type === 'klipper';
   const [showUploadForPrint, setShowUploadForPrint] = useState(false);
   const [showPrinterInfo, setShowPrinterInfo] = useState(false);
   const [showDiagnostic, setShowDiagnostic] = useState(false);
@@ -2621,7 +2628,7 @@ function PrinterCard({
     queryFn: () => firmwareApi.checkPrinterUpdate(printer.id),
     staleTime: 5 * 60 * 1000,
     refetchInterval: 5 * 60 * 1000,
-    enabled: checkPrinterFirmware && hasPermission('firmware:read'),
+    enabled: checkPrinterFirmware && hasPermission('firmware:read') && !isKlipper,
   });
 
   // Collect unique tray_info_idx values for cloud filament info lookup
@@ -3685,6 +3692,27 @@ function PrinterCard({
     },
   });
 
+  // Klipper: speed factor in percent (M220). Other than the Bambu levels this is a
+  // free number, so the status carries speed_percent instead of speed_level.
+  const printSpeedPercentMutation = useMutation({
+    mutationFn: (percent: number) => api.setPrintSpeed(printer.id, { percent }),
+    onMutate: async (percent) => {
+      await queryClient.cancelQueries({ queryKey: ['printerStatus', printer.id] });
+      const previousStatus = queryClient.getQueryData(['printerStatus', printer.id]);
+      queryClient.setQueryData(['printerStatus', printer.id], (old: typeof status) => ({
+        ...old,
+        speed_percent: percent,
+      }));
+      return { previousStatus };
+    },
+    onError: (error: Error, _, context) => {
+      if (context?.previousStatus) {
+        queryClient.setQueryData(['printerStatus', printer.id], context.previousStatus);
+      }
+      showToast(error.message || t('printers.toast.failedToSetSpeed', 'Failed to set speed'), 'error');
+    },
+  });
+
   // Print speed mutation with optimistic update
   const printSpeedMutation = useMutation({
     mutationFn: (mode: number) => api.setPrintSpeed(printer.id, mode),
@@ -4529,6 +4557,7 @@ function PrinterCard({
             <RotateCw className={`w-[var(--pc-i4,1rem)] h-[var(--pc-i4,1rem)] ${forceRefreshMutation.isPending ? 'animate-spin' : ''}`} />
             {t('printers.forceRefresh')}
           </button>
+          {!isKlipper && (
           <button
             className="w-full px-4 py-2 text-left text-sm hover:bg-bambu-dark-tertiary flex items-center gap-2"
             onClick={() => {
@@ -4539,6 +4568,8 @@ function PrinterCard({
             <Terminal className="w-[var(--pc-i4,1rem)] h-[var(--pc-i4,1rem)]" />
             {t('printers.mqttDebug')}
           </button>
+          )}
+          {!isKlipper && (
           <button
             className="w-full px-4 py-2 text-left text-sm hover:bg-bambu-dark-tertiary flex items-center gap-2"
             onClick={() => {
@@ -4549,6 +4580,7 @@ function PrinterCard({
             <Stethoscope className="w-[var(--pc-i4,1rem)] h-[var(--pc-i4,1rem)]" />
             {t('diagnostic.runButton')}
           </button>
+          )}
           <button
             className={`w-full px-4 py-2 text-left text-sm flex items-center gap-2 ${
               hasPermission('printers:delete')
@@ -5303,10 +5335,14 @@ function PrinterCard({
                   // what rebuilds the list, so the print could never get it back.
                   // Exactly one object is the real nothing-to-skip case.
                   const objectCount = status.printable_objects_count ?? 0;
-                  const canSkipObjects = isActivePrint && objectCount !== 1 && hasPermission('printers:control');
+                  // Klipper lists objects only when the slicer labelled them (exclude_object),
+                  // so zero objects is a definite "nothing to skip" there, not "not loaded".
+                  const canSkipObjects = isActivePrint && objectCount !== 1 && hasPermission('printers:control')
+                    && (!isKlipper || objectCount >= 2);
 
                   return (
                     <div className="p-2 bg-bambu-dark rounded-[10px] relative overflow-hidden">
+                      {(!isKlipper || status.features?.exclude_object) && (
                       <button
                         onClick={() => setShowSkipObjectsModal(true)}
                         disabled={!canSkipObjects}
@@ -5332,6 +5368,7 @@ function PrinterCard({
                           </span>
                         )}
                       </button>
+                      )}
                       <div className="flex items-stretch gap-2">
                         <CoverImage
                           url={coverUrl}
@@ -5558,6 +5595,12 @@ function PrinterCard({
                     ]
                   : []),
               ];
+
+              // Klipper exposes one controllable fan (the part fan, M106/M107); the
+              // Bambu aux/chamber fans do not exist there.
+              const shownFanItems = isKlipper
+                ? (status.features?.part_fan ? fanItems.filter((item) => item.key === 'part') : [])
+                : fanItems;
 
               return (
                 <>
@@ -5794,8 +5837,8 @@ function PrinterCard({
                       />
                     )}
                   </div>
-                  <div className="mt-2 flex items-center gap-1.5">
-                    {fanItems.map(({ key, label, value, Icon, activeClass }) => {
+                  <div className={`mt-2 flex items-center gap-1.5${shownFanItems.length === 0 ? ' hidden' : ''}`}>
+                    {shownFanItems.map(({ key, label, value, Icon, activeClass }) => {
                       const active = value > 0;
                       return (
                         <div
@@ -5860,6 +5903,20 @@ function PrinterCard({
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     {/* Left: Secondary controls */}
                     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      {/* Klipper: only with a light object Klipper reports. With several
+                          candidates and no clear pick, the button opens the printer's edit
+                          dialog, where the light object is chosen. */}
+                      {isKlipper && !status.features?.light && (status.features?.light_candidates?.length ?? 0) > 0 && (
+                        <button
+                          onClick={() => setShowEditModal(true)}
+                          disabled={!hasPermission('printers:update')}
+                          className={`${iconControlClass} bg-bambu-dark text-bambu-gray/50 hover:bg-bambu-dark-tertiary hover:text-white`}
+                          title={t('printers.klipperLight.choose', 'Choose which Klipper object switches the light')}
+                        >
+                          <ChamberLight on={false} className="w-[var(--pc-i4,1rem)] h-[var(--pc-i4,1rem)]" />
+                        </button>
+                      )}
+                      {(!isKlipper || status.features?.light) && (
                       <button
                         onClick={() => chamberLightMutation.mutate(!status.chamber_light)}
                         disabled={!status.connected || chamberLightMutation.isPending || !hasPermission('printers:control')}
@@ -5872,9 +5929,10 @@ function PrinterCard({
                       >
                         <ChamberLight on={status.chamber_light ?? false} className="w-[var(--pc-i4,1rem)] h-[var(--pc-i4,1rem)]" />
                       </button>
+                      )}
 
                       {/* Airduct Mode (P2S / X2D / H2* / H3C, an H2D Pro stored as "H2D Pro", #3335) */}
-                      {(['P2S', 'X2D', 'H2D', 'H2D Pro', 'H2C', 'H2S', 'H3C', 'P3C'].includes(printer.model ?? '')) && (() => {
+                      {!isKlipper && (['P2S', 'X2D', 'H2D', 'H2D Pro', 'H2C', 'H2S', 'H3C', 'P3C'].includes(printer.model ?? '')) && (() => {
                         const isHeating = status.airduct_mode === 1;
                         const Icon = isHeating ? Flame : Snowflake;
                         const color = isHeating ? 'text-orange-600 dark:text-orange-400' : 'text-sky-600 dark:text-sky-400';
@@ -6099,6 +6157,7 @@ function PrinterCard({
                         );
                       })()}
 
+                      {!isKlipper && (
                       <div className={`inline-flex rounded-lg ${printer.plate_detection_enabled ? 'ring-1 ring-green-500' : ''}`}>
                         <button
                           onClick={handleTogglePlateDetection}
@@ -6133,6 +6192,7 @@ function PrinterCard({
                           )}
                         </button>
                       </div>
+                      )}
 
                       {/* Print Speed */}
                       {(() => (
@@ -6146,7 +6206,9 @@ function PrinterCard({
                                 ? 'bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20'
                                 : 'bg-bambu-dark text-bambu-gray/50 cursor-not-allowed'
                             }`}
-                            title={isPrinting ? t('printers.speed.title') : undefined}
+                            title={isPrinting
+                              ? `${t('printers.speed.title')}${isKlipper && status.speed_percent != null ? ` (${status.speed_percent} %)` : ''}`
+                              : undefined}
                           >
                             <Gauge className="w-[var(--pc-i4,1rem)] h-[var(--pc-i4,1rem)]" />
                           </button>
@@ -6154,20 +6216,24 @@ function PrinterCard({
                             <>
                               <div className="fixed inset-0 z-40" onClick={() => setShowSpeedMenu(null)} />
                               <div className="absolute bottom-full left-0 mb-1 z-50 bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-lg shadow-lg py-1 min-w-[130px]">
-                                {([
-                                  { mode: 1, label: t('printers.speed.silent') },
-                                  { mode: 2, label: t('printers.speed.standard') },
-                                  { mode: 3, label: t('printers.speed.sport') },
-                                  { mode: 4, label: t('printers.speed.ludicrous') },
-                                ] as const).map(({ mode, label }) => (
+                                {(isKlipper
+                                  ? KLIPPER_SPEED_PERCENTS.map((percent) => ({ mode: percent, label: `${percent} %` }))
+                                  : ([
+                                    { mode: 1, label: t('printers.speed.silent') },
+                                    { mode: 2, label: t('printers.speed.standard') },
+                                    { mode: 3, label: t('printers.speed.sport') },
+                                    { mode: 4, label: t('printers.speed.ludicrous') },
+                                  ] as const)
+                                ).map(({ mode, label }) => (
                                   <button
                                     key={mode}
                                     onClick={() => {
-                                      printSpeedMutation.mutate(mode);
+                                      if (isKlipper) printSpeedPercentMutation.mutate(mode);
+                                      else printSpeedMutation.mutate(mode);
                                       setShowSpeedMenu(null);
                                     }}
                                     className={`w-full text-left px-3 py-1.5 text-xs transition-colors ${
-                                      status.speed_level === mode
+                                      (isKlipper ? status.speed_percent : status.speed_level) === mode
                                         ? 'text-bambu-green bg-bambu-green/10'
                                         : 'text-white hover:bg-bambu-dark-tertiary'
                                     }`}
@@ -10051,8 +10117,14 @@ function EditPrinterModal({
     require_plate_clear: printer.require_plate_clear == null ? '' : printer.require_plate_clear ? 'on' : 'off',
     plate_capacity: printer.plate_capacity != null ? String(printer.plate_capacity) : '',
     plate_changer_show_count: printer.plate_changer_show_count ?? true,
+    // Klipper: '' = auto-detect the light object
+    klipper_light_object: printer.klipper_light_object ?? '',
   });
   const { data: settings } = useUiSettings();
+  // Light-capable objects the card last saw on this Klipper printer (offered as choices).
+  const lightCandidates = queryClient.getQueryData<{ features?: { light_candidates?: string[] } }>(
+    ['printerStatus', printer.id]
+  )?.features?.light_candidates ?? [];
   const currency = getCurrencySymbol(settings?.currency || 'USD');
 
   // Groups can be given a location (#1727), so a move changes who can use the
@@ -10137,6 +10209,10 @@ function EditPrinterModal({
     if (form.access_code) {
       data.access_code = form.access_code;
     }
+    // Klipper light object: only sent when changed; null returns to auto-detection
+    if (printer.backend_type === 'klipper' && form.klipper_light_object !== (printer.klipper_light_object ?? '')) {
+      data.klipper_light_object = form.klipper_light_object.trim() || null;
+    }
     updateMutation.mutate(data);
   };
 
@@ -10211,6 +10287,26 @@ function EditPrinterModal({
                 placeholder={t('printers.accessCodePlaceholder')}
               />
             </div>
+            {printer.backend_type === 'klipper' && (
+              <div>
+                <label className="block text-sm text-bambu-gray mb-1">
+                  {t('printers.klipperLight.label', 'Light object (Klipper)')}
+                </label>
+                <input
+                  list={`klipper-light-${printer.id}`}
+                  className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                  value={form.klipper_light_object}
+                  onChange={(e) => setForm({ ...form, klipper_light_object: e.target.value })}
+                  placeholder={t('printers.klipperLight.placeholder', 'auto-detect, e.g. output_pin chamber_light')}
+                />
+                <datalist id={`klipper-light-${printer.id}`}>
+                  {lightCandidates.map((name) => <option key={name} value={name} />)}
+                </datalist>
+                <p className="text-xs text-bambu-gray mt-1">
+                  {t('printers.klipperLight.help', 'Name of the object in printer.cfg that switches the light. Leave empty to detect it automatically.')}
+                </p>
+              </div>
+            )}
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.model')}</label>
               <select

@@ -583,7 +583,7 @@ async def update_printer(
             )
 
     # Reconnect if connection settings changed
-    if any(k in update_data for k in ["ip_address", "access_code", "is_active"]):
+    if any(k in update_data for k in ["ip_address", "access_code", "is_active", "klipper_light_object"]):
         printer_manager.disconnect_printer(printer_id)
         if printer.is_active:
             await printer_manager.connect_printer(printer)
@@ -972,6 +972,9 @@ async def _printer_status(db: AsyncSession, printer: Printer) -> PrinterStatus:
         stg=state.stg,
         airduct_mode=state.airduct_mode,
         speed_level=state.speed_level,
+        speed_percent=state.speed_percent,
+        backend_type=printer.backend_type,
+        features=state.backend_features,
         chamber_light=state.chamber_light,
         active_extruder=state.active_extruder,
         ams_mapping=ams_mapping,
@@ -4104,11 +4107,12 @@ async def resume_print(
 @router.post("/{printer_id}/print-speed")
 async def set_print_speed(
     printer_id: int,
-    mode: int = Query(..., ge=1, le=4, description="Speed mode (1=silent, 2=standard, 3=sport, 4=ludicrous)"),
+    mode: int | None = Query(None, ge=1, le=4, description="Speed mode (1=silent, 2=standard, 3=sport, 4=ludicrous)"),
+    percent: int | None = Query(None, ge=10, le=300, description="Klipper only: speed factor in percent (M220)"),
     _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
-    """Set the print speed mode."""
+    """Set the print speed: a mode (Bambu) or a percentage (Klipper)."""
     result = await db.execute(select(Printer).where(Printer.id == printer_id))
     printer = result.scalar_one_or_none()
     if not printer:
@@ -4117,6 +4121,15 @@ async def set_print_speed(
     client = printer_manager.get_client(printer_id)
     if not client:
         raise HTTPException(400, "Printer not connected")
+
+    if printer.backend_type == "klipper":
+        if percent is None:
+            raise HTTPException(400, "Klipper printers take a speed percentage (percent=10..300)")
+        if not client.set_print_speed_percent(percent):
+            raise HTTPException(500, "Failed to set print speed")
+        return {"success": True, "message": f"Print speed set to {percent}%"}
+    if mode is None or percent is not None:
+        raise HTTPException(400, "Bambu printers take a speed mode (mode=1..4)")
 
     success = client.set_print_speed(mode)
     if not success:
@@ -4643,8 +4656,13 @@ async def get_printable_objects(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
+    is_klipper = printer.backend_type == "klipper"
+    if is_klipper:
+        # Klipper tells us which objects the slicer labelled ([exclude_object]); no 3MF or FTPS involved.
+        await asyncio.to_thread(client.refresh_objects)
+
     # Reload objects from 3MF if requested or no objects loaded
-    if reload or not client.state.printable_objects:
+    if not is_klipper and (reload or not client.state.printable_objects):
         # The archive of a running print normally holds the very file the
         # printer is executing, so ask the disk before asking the printer:
         # the fan-out below pulls the whole 3MF over FTPS from a machine that
@@ -4677,7 +4695,7 @@ async def get_printable_objects(
 
     # Only when the disk could not answer: a `reload=true` that the archive
     # satisfied has already refreshed from the file the printer is running.
-    if not client.state.printable_objects:
+    if not is_klipper and not client.state.printable_objects:
         subtask_name = client.state.subtask_name
         if subtask_name:
             from backend.app.services.archive import extract_printable_objects_from_3mf

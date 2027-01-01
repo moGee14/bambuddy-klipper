@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import logging
 import threading
+from urllib.parse import quote
 from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 
 from backend.app.services.bambu_mqtt import PrinterState
+from backend.app.services.moonraker import features as kfeatures
 from backend.app.services.moonraker import qidi
 from backend.app.services.printer_backend import BackendCapabilities, FilamentUnit
 
@@ -40,7 +42,7 @@ _STATE_MAP = {
 
 # Objects requested per poll. Missing objects (e.g. no heated bed) are simply
 # absent from the reply; the parser tolerates that.
-_QUERY_OBJECTS = "print_stats&display_status&virtual_sdcard&extruder&heater_bed&toolhead"
+_QUERY_OBJECTS = "print_stats&display_status&virtual_sdcard&extruder&heater_bed&toolhead&gcode_move&exclude_object&fan"
 
 
 class MoonrakerError(RuntimeError):
@@ -72,8 +74,12 @@ class MoonrakerClient:
         on_print_start: Callable[[dict], None] | None = None,
         on_print_complete: Callable[[dict], None] | None = None,
         transport: httpx.BaseTransport | None = None,
+        light_object: str | None = None,
     ):
         self.base_url = f"http://{host}:{port}"
+        self._light_override = light_object or None
+        self._features: kfeatures.KlipperFeatures | None = None  # detected on first successful poll
+        self._names_by_id: dict[int, str] = {}  # skip-object ids -> Klipper object names
         self.poll_interval = poll_interval
         self.state = PrinterState()
         self._on_state_change = on_state_change
@@ -122,7 +128,18 @@ class MoonrakerClient:
 
     def poll_once(self) -> PrinterState:
         """Query Moonraker once and update ``self.state``. Raises on transport errors."""
-        status = self._get(f"/printer/objects/query?{_QUERY_OBJECTS}")["result"]["status"]
+        if self._features is None:
+            try:
+                objects = self._objects()
+            except (KeyError, TypeError, MoonrakerError):
+                objects = []  # Klipper not ready (or an unusual server): retry on the next poll
+            if objects:
+                self._features = kfeatures.detect_features(objects, self._light_override)
+                self.state.backend_features = self._features.as_dict()
+        query = _QUERY_OBJECTS
+        if self._features and self._features.light:
+            query += "&" + quote(self._features.light)
+        status = self._get(f"/printer/objects/query?{query}")["result"]["status"]
         previous = self.state.state
         self._apply_status(status)
         self.state.connected = True
@@ -163,6 +180,30 @@ class MoonrakerClient:
             temps["bed_target"] = status["heater_bed"].get("target", 0.0)
         st.temperatures = temps
         st.raw_data = status
+
+        # Speed factor (M220) as percent; the card shows and sets a percentage for Klipper.
+        factor = (status.get("gcode_move") or {}).get("speed_factor")
+        if factor is not None:
+            st.speed_percent = round(float(factor) * 100)
+
+        # Part cooling fan: Klipper reports 0..1, Bambu's field is a 0..15 scale the UI converts.
+        fan = (status.get("fan") or {}).get("speed")
+        if fan is not None:
+            st.cooling_fan_speed = round(float(fan) * 15)
+
+        feats = self._features
+        if feats and feats.light:
+            state = kfeatures.read_light_state(feats.light, status)
+            if state is not None:
+                st.chamber_light = state
+
+        # Objects the slicer labelled for [exclude_object]: map to Bambuddy's skip-object model.
+        if feats and feats.exclude_object:
+            printable, skipped = kfeatures.parse_exclude_object(status)
+            if st.state in ("RUNNING", "PAUSE") or printable:
+                st.printable_objects = printable
+                st.skipped_objects = skipped
+                self._names_by_id = {i: o["name"] for i, o in printable.items()}
 
     def _fire_transitions(self, previous: str, current: str) -> None:
         if previous == current:
@@ -254,6 +295,49 @@ class MoonrakerClient:
 
     def send_drying_command(self, *_args, **_kwargs) -> bool:
         return False  # no filament dryer on a plain Klipper printer
+
+    # --- Controls the card offers for Klipper -----------------------------------------------
+
+    def _require(self, ok: bool, what: str) -> None:
+        if not ok:
+            raise UnsupportedOperation(f"{what} is not available on this Klipper printer")
+
+    def set_chamber_light(self, on: bool) -> bool:
+        feats = self._features
+        self._require(bool(feats and feats.light), "A light")
+        return self.send_gcode(kfeatures.light_gcode(feats.light, on))
+
+    def set_print_speed_percent(self, percent: int) -> bool:
+        """Speed factor in percent (``M220``); 100 = as sliced."""
+        return self.send_gcode(f"M220 S{int(percent)}")
+
+    def set_nozzle_temperature(self, target: int, nozzle: int = 0) -> bool:
+        return self.send_gcode(f"M104 S{int(target)}")
+
+    def set_bed_temperature(self, target: int) -> bool:
+        self._require(bool(self._features and self._features.heated_bed), "A heated bed")
+        return self.send_gcode(f"M140 S{int(target)}")
+
+    def set_fan_speed(self, fan_id: int, pwm_speed: int) -> bool:
+        """Part cooling fan only (Bambu fan id 1); ``pwm_speed`` is 0..255."""
+        self._require(fan_id == 1 and bool(self._features and self._features.part_fan), "This fan")
+        return self.send_gcode(f"M106 S{int(pwm_speed)}" if pwm_speed > 0 else "M107")
+
+    def skip_objects(self, object_ids: list[int]) -> bool:
+        """Exclude objects from the running print (``EXCLUDE_OBJECT``); ids as in ``printable_objects``."""
+        self._require(bool(self._features and self._features.exclude_object), "Object exclusion")
+        names = [self._names_by_id[i] for i in object_ids if i in self._names_by_id]
+        if len(names) != len(object_ids):
+            return False
+        return all(self.send_gcode(f'EXCLUDE_OBJECT NAME="{name}"') for name in names)
+
+    def refresh_objects(self) -> None:
+        """Re-read the exclude_object state now (the card opens the skip dialog)."""
+        self.poll_once()
+
+    @property
+    def features(self) -> kfeatures.KlipperFeatures:
+        return self._features or kfeatures.KlipperFeatures()
 
     def send_gcode(self, script: str) -> bool:
         """Run G-code on the printer (jog, home, ...): Moonraker's ``/printer/gcode/script``."""

@@ -6369,6 +6369,7 @@ async def _run_migrations(conn):
     await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN gateway_port INTEGER")
     await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN gateway_api_key VARCHAR(64)")
     await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN gateway_mode VARCHAR(10) NOT NULL DEFAULT 'forward'")
+    await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN klipper_light_object VARCHAR(100)")
     # klipper_jobs is a new table (create_all); this only matters for databases from before plateindex existed
     await _safe_execute(conn, "ALTER TABLE klipper_jobs ADD COLUMN plateindex VARCHAR(10)")
     await _safe_execute(

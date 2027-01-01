@@ -30,6 +30,9 @@ class Printer(Base):
     # "forward" = straight to the printer, "review" = hold until someone releases it,
     # "queue" = send automatically once the printer is idle.
     gateway_mode: Mapped[str] = mapped_column(String(10), default="forward", server_default="forward")
+    # Klipper only: the Klipper object used as chamber light ("output_pin chamber_light", "neopixel lamp", ...).
+    # NULL = auto-detect from the printer's object list.
+    klipper_light_object: Mapped[str | None] = mapped_column(String(100), nullable=True)
     model: Mapped[str | None] = mapped_column(String(50))
     location: Mapped[str | None] = mapped_column(String(100))  # Group/location name
     nozzle_count: Mapped[int] = mapped_column(default=1)  # 1 or 2, auto-detected from MQTT
