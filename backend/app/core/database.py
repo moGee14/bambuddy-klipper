@@ -6372,6 +6372,8 @@ async def _run_migrations(conn):
     await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN klipper_light_object VARCHAR(100)")
     # klipper_jobs is a new table (create_all); this only matters for databases from before plateindex existed
     await _safe_execute(conn, "ALTER TABLE klipper_jobs ADD COLUMN plateindex VARCHAR(10)")
+    # Klipper uploads are queue items now; the remote path keeps the slicer's sub-directory
+    await _safe_execute(conn, "ALTER TABLE print_queue ADD COLUMN remote_path VARCHAR(500)")
     await _safe_execute(
         conn, "CREATE UNIQUE INDEX IF NOT EXISTS ix_printers_gateway_port ON printers (gateway_port)"
     )

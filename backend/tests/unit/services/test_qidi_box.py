@@ -2,8 +2,7 @@
 
 import httpx
 
-from backend.app.services.moonraker import MoonrakerClient
-from backend.app.services.moonraker import qidi
+from backend.app.services.moonraker import MoonrakerClient, qidi
 
 CFG = """
 [fila1]

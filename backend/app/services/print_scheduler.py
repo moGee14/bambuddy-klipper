@@ -94,6 +94,7 @@ from backend.app.services.finance_budget import (
 )
 from backend.app.services.ha_sensor_manager import ha_sensor_manager
 from backend.app.services.inventory_stock import StockEntry, inventory_stock, stock_in
+from backend.app.services.klipper_queue import klipper_printer_filter
 from backend.app.services.mqtt_relay import mqtt_relay
 from backend.app.services.notification_service import notification_service
 from backend.app.services.plate_changer import is_count_pending, is_count_unknown
@@ -2753,6 +2754,8 @@ class PrintScheduler:
                 result = await db.execute(
                     select(PrintQueueItem)
                     .where(PrintQueueItem.status == "pending")
+                    # Klipper uploads are sent by the Klipper dispatcher, never by this Bambu pipeline
+                    .where(klipper_printer_filter())
                     # Never re-select a row a dispatch worker has already claimed
                     # (#2615) — belt-and-suspenders with the _inflight exclusion
                     # below, and the guard that lets an orphaned claim be ignored
@@ -2780,6 +2783,8 @@ class PrintScheduler:
                 result = await db.execute(
                     select(PrintQueueItem)
                     .where(PrintQueueItem.status == "pending")
+                    # Klipper uploads are sent by the Klipper dispatcher, never by this Bambu pipeline
+                    .where(klipper_printer_filter())
                     # Skip rows already claimed by a dispatch worker (#2615).
                     .where(PrintQueueItem.dispatching_at.is_(None))
                     .options(

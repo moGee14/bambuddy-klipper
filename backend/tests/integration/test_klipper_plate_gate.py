@@ -21,8 +21,10 @@ import uvicorn
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from backend.app.models.klipper_job import KlipperJob
+from backend.app.core.config import settings
+from backend.app.models.print_queue import PrintQueueItem
 from backend.app.models.printer import Printer
+from backend.app.services import klipper_queue
 from backend.app.services.moonraker_gateway.jobs import KlipperJobDispatcher
 from backend.app.services.printer_manager import printer_manager
 
@@ -43,6 +45,7 @@ def _free_port() -> int:
 async def rig(db_session, test_engine, tmp_path, monkeypatch):
     """A connected simulated printer, a dispatcher, and helpers to step time."""
     factory = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+    monkeypatch.setattr(settings, "archive_dir", tmp_path / "archive")  # library files of the queued uploads
     # The flag is persisted and read back through the app's session factory: point it at the test database.
     monkeypatch.setattr("backend.app.core.database.async_session", factory)
     sim = sim_mod.SimState(light=None, total_seconds=600.0)
@@ -54,8 +57,12 @@ async def rig(db_session, test_engine, tmp_path, monkeypatch):
         time.sleep(0.02)
 
     printer = Printer(
-        name="K", serial_number=f"KLIPPER-{port}", ip_address="127.0.0.1", access_code="",
-        backend_type="klipper", backend_port=port,
+        name="K",
+        serial_number=f"KLIPPER-{port}",
+        ip_address="127.0.0.1",
+        access_code="",
+        backend_type="klipper",
+        backend_port=port,
     )
     db_session.add(printer)
     await db_session.commit()
@@ -69,7 +76,15 @@ async def rig(db_session, test_engine, tmp_path, monkeypatch):
         pass
 
     r = Rig()
-    r.sim, r.port, r.printer, r.client, r.dispatcher, r.factory, r.tmp = sim, port, printer, client, dispatcher, factory, tmp_path
+    r.sim, r.port, r.printer, r.client, r.dispatcher, r.factory, r.tmp = (
+        sim,
+        port,
+        printer,
+        client,
+        dispatcher,
+        factory,
+        tmp_path,
+    )
     r.pid = printer.id
     r.base = f"http://127.0.0.1:{port}"
 
@@ -85,19 +100,23 @@ async def rig(db_session, test_engine, tmp_path, monkeypatch):
         await dispatcher.dispatch_once()
         poll()
 
-    async def queue(name="next.gcode"):
+    async def queue(name="next.gcode", *, manual_start=False):
+        """An upload of the slicer as the gateway stores it: a library file and a queue item."""
         path = tmp_path / name
         path.write_bytes(b"G28\n")
         async with factory() as db:
-            db.add(KlipperJob(printer_id=printer.id, filename=name, stored_path=str(path), size_bytes=4,
-                              print_requested=True, status="queued"))
+            await klipper_queue.add_upload_to_queue(
+                db, printer.id, path, name, directory=None, plateindex=None, manual_start=manual_start
+            )
             await db.commit()
 
     r.poll, r.tick, r.queue = poll, tick, queue
     r.post = lambda path: httpx.post(r.base + path)
     r.awaiting = lambda: printer_manager.is_awaiting_plate_clear(printer.id)
     yield r
-    await asyncio.sleep(0.3)  # let persistence writes still queued on this loop finish before the next test reuses the id
+    await asyncio.sleep(
+        0.3
+    )  # let persistence writes still queued on this loop finish before the next test reuses the id
     printer_manager.disconnect_printer(printer.id)
     server.should_exit = True
     thread.join(timeout=5)
@@ -198,7 +217,11 @@ async def test_print_started_at_the_printer_itself_raises_the_gate(rig):
 async def test_print_from_the_slicer_in_forward_mode_raises_the_gate(rig):
     """Forward mode sends straight to Klipper; the dispatcher never sees the print."""
     await _wait_idle(rig)
-    httpx.post(rig.base + "/server/files/upload", data={"root": "gcodes", "print": "true"}, files={"file": ("fwd.gcode", b"G28")})
+    httpx.post(
+        rig.base + "/server/files/upload",
+        data={"root": "gcodes", "print": "true"},
+        files={"file": ("fwd.gcode", b"G28")},
+    )
     rig.poll()
     assert rig.sim.started == ["fwd.gcode"] and rig.awaiting()
     rig.post("/sim/finish")
@@ -289,25 +312,72 @@ async def test_queue_list_gives_the_reason_each_job_waits(rig, async_client):
     await rig.tick()  # one.gcode is sent, the plate is occupied
     await rig.queue("two.gcode")
     await rig.queue("three.gcode")
-    async with rig.factory() as db:
-        db.add(KlipperJob(printer_id=rig.pid, filename="held.gcode", stored_path=str(rig.tmp / "h"), size_bytes=1,
-                          print_requested=True, status="held"))
-        await db.commit()
+    await rig.queue("held.gcode", manual_start=True)
+    await rig.tick()
 
     async def reasons():
-        body = (await async_client.get("/api/v1/klipper-jobs/")).json()
-        return {j["filename"]: (j["waiting_reason"], j["awaiting_plate_clear"], j["printer_name"]) for j in body if j["status"] != "sent"}
+        body = (await async_client.get("/api/v1/queue/")).json()
+        return {
+            f"{j['library_file_name']}.gcode": (j["status"], j["waiting_reason"], j["manual_start"])
+            for j in body
+            if j["status"] == "pending"
+        }
 
     r = await reasons()
-    assert r["two.gcode"] == ("printer_busy", False, "K")  # one.gcode is printing
-    assert r["three.gcode"][0] == "waiting_in_line" and r["held.gcode"][0] == "waiting_for_release"
+    assert r["two.gcode"] == ("pending", "Printer is busy", False)  # one.gcode is printing
+    assert r["three.gcode"][1] == "Printer is busy" and r["held.gcode"][2] is True
 
     rig.post("/sim/finish")
     rig.post("/sim/restart")
     await rig.tick()
     r = await reasons()
-    assert r["two.gcode"] == ("waiting_for_plate_clear", True, "K")  # idle again, but the plate is not confirmed
-    assert r["three.gcode"][0] == "waiting_in_line"
+    assert r["two.gcode"][1] == "Waiting for the build plate to be confirmed clear"  # idle, but not confirmed
 
     assert (await async_client.post(f"/api/v1/klipper-jobs/printers/{rig.pid}/plate-cleared")).status_code == 200
-    assert (await reasons())["two.gcode"][0] == "next_in_line"
+    await rig.tick()
+    r = await reasons()
+    assert "two.gcode" not in r  # started
+    await rig.tick()
+    assert (await reasons())["three.gcode"][1] == "Printer is busy"
+
+
+async def test_release_sorting_and_schedule_never_bypass_the_gate(rig, async_client):
+    """Every way to move an item (manual start, drag sorting, scheduled time) still needs the confirmation."""
+    await _wait_idle(rig)
+    await rig.queue("one.gcode")
+    await rig.tick()
+    rig.post("/sim/finish")
+    rig.post("/sim/restart")
+    rig.poll()
+    assert rig.awaiting()
+    await rig.queue("two.gcode", manual_start=True)
+    await rig.queue("three.gcode")
+    async with rig.factory() as db:
+        two, three = (
+            (
+                await db.execute(
+                    select(PrintQueueItem).where(PrintQueueItem.status == "pending").order_by(PrintQueueItem.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        two_id, three_id = two.id, three.id
+
+    # manual start of a waiting item
+    assert (await async_client.post(f"/api/v1/queue/{two_id}/start")).status_code == 200
+    await rig.tick()
+    # drag sorting: put the last one first
+    assert (
+        await async_client.post(
+            "/api/v1/queue/reorder", json={"items": [{"id": three_id, "position": 0}, {"id": two_id, "position": 1}]}
+        )
+    ).status_code == 200
+    # a scheduled time that has passed
+    await async_client.patch(f"/api/v1/queue/{three_id}", json={"scheduled_time": "2020-01-01T00:00:00"})
+    await rig.tick()
+    assert rig.sim.started == ["one.gcode"]  # nothing started: the plate is not confirmed
+
+    assert (await async_client.post(f"/api/v1/klipper-jobs/printers/{rig.pid}/plate-cleared")).status_code == 200
+    await rig.tick()
+    assert rig.sim.started == ["one.gcode", "three.gcode"]  # the sorted order, one job for one confirmation

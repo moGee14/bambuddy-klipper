@@ -123,4 +123,22 @@ describe('PrintersPage - Klipper printer card', () => {
     expect(captured!.get('percent')).toBe('150');
     expect(captured!.get('mode')).toBeNull();
   });
+
+  it('asks to confirm the build plate after a print even when the plate-clear setting is off', async () => {
+    // Klipper queue items only start onto a confirmed plate, so the button must always be there.
+    const user = userEvent.setup();
+    let cleared = false;
+    serveStatus({ ...baseStatus, state: 'IDLE', awaiting_plate_clear: true });
+    server.use(
+      http.get('/api/v1/settings/', () => HttpResponse.json({ require_plate_clear: false })),
+      http.post('/api/v1/printers/:id/clear-plate', () => {
+        cleared = true;
+        return HttpResponse.json({ success: true, message: 'ok' });
+      }),
+    );
+    render(<PrintersPage />);
+
+    await user.click(await screen.findByRole('button', { name: /Mark plate as cleared|Plate cleared|Build plate cleared/i }));
+    await waitFor(() => expect(cleared).toBe(true));
+  });
 });

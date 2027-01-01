@@ -49,6 +49,7 @@ from backend.app.api.routes import (
     groups,
     ha_sensors,
     inventory,
+    klipper_jobs,
     kprofiles,
     label_templates,
     labels,
@@ -76,7 +77,6 @@ from backend.app.api.routes import (
     print_queue,
     printer_locations,
     printer_sensor_history,
-    klipper_jobs,
     printers,
     project_labels,
     projects,
@@ -150,6 +150,7 @@ from backend.app.services.hms_errors import hms_fault_counts as _hms_fault_count
 from backend.app.services.library_trash import library_trash_service
 from backend.app.services.local_backup import local_backup_service
 from backend.app.services.location_ha_sensor_manager import location_ha_sensor_manager
+from backend.app.services.moonraker import UnsupportedOperation
 from backend.app.services.mqtt_relay import mqtt_relay
 from backend.app.services.mqtt_smart_plug import mqtt_smart_plug_service
 from backend.app.services.notification_service import notification_service
@@ -168,7 +169,6 @@ from backend.app.services.print_storage import (
     ftp_probe_paths,
     print_file_reachable_over_ftp,
 )
-from backend.app.services.moonraker import UnsupportedOperation
 from backend.app.services.printer_manager import (
     init_printer_connections,
     parse_plate_id,

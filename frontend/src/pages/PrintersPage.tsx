@@ -242,7 +242,6 @@ import { Collapsible } from '../components/Collapsible';
 import { ConnectionDiagnosticModal, DiagnosticChecklist } from '../components/ConnectionDiagnostic';
 import { getColorName, parseFilamentColor, isLightColor } from '../utils/colors';
 import { NumberInput } from '../components/NumberInput';
-import { KlipperJobsPanel } from '../components/KlipperJobsPanel';
 import { getCurrencySymbol } from '../utils/currency';
 import { useUiSettings } from '../hooks/useUiSettings';
 import { isSlicedLibraryFile, mayBeSlicedFileName } from '../utils/libraryFiles';
@@ -2956,7 +2955,8 @@ function PrinterCard({
     select: (archives) => archives.find((a) => a.printer_id === printer.id),
   });
   const isPrintingOrPaused = status?.state === 'RUNNING' || status?.state === 'PAUSE';
-  const needsPlateClear = requirePlateClear && status?.awaiting_plate_clear === true;
+  // A Klipper printer always asks for the confirmation: its queue never starts onto an unconfirmed plate.
+  const needsPlateClear = (requirePlateClear || isKlipper) && status?.awaiting_plate_clear === true;
   const queuePreheat = status?.queue_preheat ?? null;
   const soakSecondsLeft = useSoakSecondsLeft(queuePreheat);
   // Post-print outcome confirmation on the card (#1898): while the plate-clear
@@ -9145,9 +9145,6 @@ function PrinterCard({
           </>
         );
       })()}
-      {printer.backend_type === 'klipper' && printer.gateway_mode && printer.gateway_mode !== 'forward' && (
-        <KlipperJobsPanel printer={printer} />
-      )}
     </Card>
   );
 }

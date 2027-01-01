@@ -999,6 +999,12 @@ _QUEUE_ITEM_LOADS = (
 )
 
 
+async def _is_klipper_printer(db: AsyncSession, printer_id: int | None) -> bool:
+    if printer_id is None:
+        return False
+    return (await db.execute(select(Printer.backend_type).where(Printer.id == printer_id))).scalar_one_or_none() == "klipper"
+
+
 @router.get("/", response_model=list[PrintQueueItemResponse])
 async def list_queue(
     printer_id: int | None = Query(None, description="Filter by printer (-1 for unassigned)"),
@@ -3238,6 +3244,12 @@ async def update_queue_item(
     if new_printer_id and new_target_model:
         raise HTTPException(400, "Cannot specify both printer_id and target_model")
 
+    # A Klipper item stays on its printer (its file is G-code for that machine), and nothing else
+    # moves onto a Klipper printer: the Bambu pipeline and the Klipper dispatcher are separate.
+    if ("printer_id" in update_data and update_data["printer_id"] != item.printer_id) or update_data.get("target_model"):
+        if await _is_klipper_printer(db, item.printer_id) or await _is_klipper_printer(db, update_data.get("printer_id")):
+            raise HTTPException(400, "Klipper queue items cannot be moved to another printer or model")
+
     # Validate new printer_id if being changed (and not None)
     if "printer_id" in update_data and update_data["printer_id"] is not None:
         printer_scope.ensure(update_data["printer_id"])
@@ -3902,6 +3914,17 @@ async def start_queue_item(
 
     if item.status != "pending":
         raise HTTPException(400, f"Can only start pending items, current status: '{item.status}'")
+
+    # Klipper printers have no AMS, filament inventory or budget checks here: releasing the item is
+    # all there is. The Klipper dispatcher sends it, and only with the build plate confirmed clear.
+    if await _is_klipper_printer(db, item.printer_id):
+        item.manual_start = False
+        if user is not None and item.created_by_id is None:
+            item.created_by_id = user.id
+        await db.commit()
+        await db.refresh(item, ["archive", "printer", "library_file", "created_by", "batch", "cost_center"])
+        logger.info("Klipper queue item %s released", item_id)
+        return _enrich_response(item)
 
     item.estimated_cost = await _trusted_item_estimated_cost(
         db,

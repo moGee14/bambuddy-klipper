@@ -16,15 +16,14 @@ from __future__ import annotations
 
 import logging
 import threading
-from urllib.parse import quote
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 
 from backend.app.services.bambu_mqtt import PrinterState
-from backend.app.services.moonraker import features as kfeatures
-from backend.app.services.moonraker import qidi
+from backend.app.services.moonraker import features as kfeatures, qidi
 from backend.app.services.printer_backend import BackendCapabilities, FilamentUnit
 
 logger = logging.getLogger(__name__)

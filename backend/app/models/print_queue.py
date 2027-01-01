@@ -157,6 +157,10 @@ class PrintQueueItem(Base):
     # run's note when the job prints, so History finds it too.
     label: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
+    # Klipper printers: the file's path on the printer as the slicer named it (a sub-directory
+    # plus name, e.g. "orca/plate.gcode.3mf"); NULL for Bambu items and for a plain file name.
+    remote_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
     # Status: pending, printing, completed, failed, skipped, cancelled
     status: Mapped[str] = mapped_column(String(20), default="pending")
 

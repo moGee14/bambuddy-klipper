@@ -1,8 +1,9 @@
-"""The Klipper job routes, called over the real HTTP stack the way the UI calls them.
+"""The Klipper queue items over the real HTTP stack, with the requests the UI sends.
 
-Regression: release/delete answered 422 "Field required" because they used the
-path-``printer_id`` permission dependency on a ``{job_id}`` route; the unit tests of the
-queue never went through the routes, so nothing noticed.
+Uploads of a Klipper printer are ordinary queue items; these tests go through the routes the queue
+page and the printer card use (list, release, delete, plate-cleared), with and without
+authentication. Regression background: a route once answered 422 "Field required" because it used
+the path-``printer_id`` permission dependency on an item route; service-level tests never saw it.
 """
 
 from unittest.mock import patch
@@ -10,8 +11,9 @@ from unittest.mock import patch
 import pytest
 from httpx import AsyncClient
 
-from backend.app.models.klipper_job import KlipperJob
+from backend.app.core.config import settings
 from backend.app.models.printer import Printer
+from backend.app.services import klipper_queue
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
@@ -20,45 +22,47 @@ UI_HEADERS = {"Content-Type": "application/json"}
 
 
 @pytest.fixture
-async def job_factory(db_session, tmp_path):
+async def job_factory(db_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "archive_dir", tmp_path / "archive")
     printer = Printer(
         name="SV08", serial_number="KLIPPER-JOBS", ip_address="10.0.0.4", access_code="", backend_type="klipper"
     )
     db_session.add(printer)
     await db_session.commit()
 
-    async def _create(status="held", name="wuerfel.gcode"):
+    async def _create(manual_start=True, name="wuerfel.gcode"):
         stored = tmp_path / name
         stored.write_text("G28\n")
-        job = KlipperJob(printer_id=printer.id, filename=name, stored_path=str(stored), size_bytes=4, status=status)
-        db_session.add(job)
+        item = await klipper_queue.add_upload_to_queue(
+            db_session, printer.id, stored, name, directory=None, plateindex=None, manual_start=manual_start
+        )
         await db_session.commit()
-        return job
+        return item
 
     _create.printer = printer
     return _create
 
 
 async def _exercise(client: AsyncClient, factory, headers):
-    """List, release, retry, delete and plate-cleared, with the UI's exact requests."""
+    """List, release, delete and plate-cleared, with the UI's exact requests."""
     pid = factory.printer.id
-    held = await factory(status="held")
-    failed = await factory(status="failed", name="failed.gcode")
-    doomed = await factory(status="held", name="doomed.gcode")
+    held = await factory(manual_start=True)
+    doomed = await factory(manual_start=True, name="doomed.gcode")
 
-    listed = await client.get(f"/api/v1/klipper-jobs/?printer_id={pid}", headers=headers)
+    listed = await client.get(f"/api/v1/queue/?printer_id={pid}", headers=headers)
     assert listed.status_code == 200, listed.text
-    assert {j["filename"] for j in listed.json()} == {"wuerfel.gcode", "failed.gcode", "doomed.gcode"}
+    assert {j["library_file_name"] for j in listed.json()} == {"wuerfel", "doomed"}
 
-    released = await client.post(f"/api/v1/klipper-jobs/{held.id}/release", headers=headers)
+    released = await client.post(f"/api/v1/queue/{held.id}/start", headers=headers)
     assert released.status_code == 200, released.text
-    assert released.json()["status"] == "queued"
+    assert released.json()["manual_start"] is False and released.json()["status"] == "pending"
 
-    retried = await client.post(f"/api/v1/klipper-jobs/{failed.id}/release", headers=headers)  # UI "Retry"
-    assert retried.status_code == 200 and retried.json()["status"] == "queued"
-
-    deleted = await client.delete(f"/api/v1/klipper-jobs/{doomed.id}", headers=headers)
+    deleted = await client.delete(f"/api/v1/queue/{doomed.id}", headers=headers)
     assert deleted.status_code == 200, deleted.text
+
+    # Klipper items stay on their printer
+    moved = await client.patch(f"/api/v1/queue/{held.id}", headers=headers, json={"target_model": "X1C"})
+    assert moved.status_code == 400
 
     from backend.app.services.moonraker_gateway.service import KlipperGatewayService
 
@@ -69,7 +73,7 @@ async def _exercise(client: AsyncClient, factory, headers):
     await dispatcher.stop_all()
     assert cleared.status_code == 200, cleared.text
 
-    assert (await client.post("/api/v1/klipper-jobs/99999/release", headers=headers)).status_code == 404
+    assert (await client.post("/api/v1/queue/99999/start", headers=headers)).status_code == 404
 
 
 async def test_ui_requests_with_auth_disabled(async_client, job_factory):
@@ -95,20 +99,25 @@ async def test_ui_requests_with_auth_enabled(async_client, job_factory):
         json={"auth_enabled": True, "admin_username": "kadmin", "admin_password": "AdminPass1!"},
     )
     admin = await _login_admin(async_client)
-    operator = await _login(async_client, admin, "operator", ["printers:read", "printers:control"])
-    viewer = await _login(async_client, admin, "viewer", ["printers:read"])
+    viewer = await _login(async_client, admin, "viewer", ["printers:read", "queue:read_all"])
 
-    held = await job_factory(status="held")
+    waiting = await job_factory(manual_start=True)
     pid = job_factory.printer.id
 
     # no credentials: rejected, not a validation error
-    assert (await async_client.post(f"/api/v1/klipper-jobs/{held.id}/release", headers=UI_HEADERS)).status_code == 401
-    # read-only user can list but not release or delete
-    assert (await async_client.get(f"/api/v1/klipper-jobs/?printer_id={pid}", headers=viewer)).status_code == 200
-    assert (await async_client.post(f"/api/v1/klipper-jobs/{held.id}/release", headers=viewer)).status_code == 403
-    assert (await async_client.delete(f"/api/v1/klipper-jobs/{held.id}", headers=viewer)).status_code == 403
+    assert (
+        await async_client.post(f"/api/v1/klipper-jobs/printers/{pid}/plate-cleared", headers=UI_HEADERS)
+    ).status_code == 401
+    # a read-only user can list but not confirm the plate
+    assert (await async_client.get(f"/api/v1/queue/?printer_id={pid}", headers=viewer)).status_code == 200
+    assert (
+        await async_client.post(f"/api/v1/klipper-jobs/printers/{pid}/plate-cleared", headers=viewer)
+    ).status_code == 403
 
-    await _exercise(async_client, job_factory, operator)
+    # ... and cannot release a waiting item either
+    assert (await async_client.post(f"/api/v1/queue/{waiting.id}/start", headers=viewer)).status_code == 403
+
+    await _exercise(async_client, job_factory, admin)
 
 
 async def _login_admin(client: AsyncClient) -> dict:

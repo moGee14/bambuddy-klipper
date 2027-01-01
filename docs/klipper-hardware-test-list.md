@@ -49,5 +49,14 @@ Checked against the simulator only (`backend/tests/integration/test_klipper_plat
 ## Print end
 - [ ] A finished Klipper print logs no Bambu FTP errors (no 3MF download, no SD cleanup, no finish photo unless an external camera is set). Archives of Klipper prints have no 3MF/thumbnail yet.
 
+## Uploads as queue items (klipper-queue)
+
+Only tested against the simulator and synthetic G-code headers.
+
+- Orca's G-code header of a real slice: does the queue row show print time, weight, material and the preview image? The parser reads `estimated printing time (normal mode)`, `total filament weight [g]`, `filament_type`, `filament_colour`, `layer_height`, `nozzle_diameter` and the `thumbnail` block. Other slicers or firmware-specific headers (QIDI Studio, Creality Print) may name these differently; a missing value only leaves that field empty.
+- A `.gcode.3mf` from the QIDI agent is stored as a library file without header data (no time/weight in the row).
+- Cancelling a print on the printer: the item must close as "cancelled" within a few seconds (Klipper reports idle, the dispatcher reads the raw state).
+- Klipper restart during a print: the item closes as "failed" after 30 s of "standby".
+
 ## Not covered
 - Creality CFS and Anycubic ACE (no device available); QIDI Box control (load/unload) from Bambuddy.
