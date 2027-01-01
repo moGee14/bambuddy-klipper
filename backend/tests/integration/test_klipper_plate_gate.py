@@ -280,3 +280,34 @@ async def test_confirmation_releases_exactly_one_job(rig, async_client):
     assert rig.sim.started == ["one.gcode", "two.gcode"]
     await rig.tick()
     assert rig.sim.started == ["one.gcode", "two.gcode"]  # three waits for the next confirmation
+
+
+async def test_queue_list_gives_the_reason_each_job_waits(rig, async_client):
+    """The queue page shows why a job is not printing: plate, printer busy, place in line, release."""
+    await _wait_idle(rig)
+    await rig.queue("one.gcode")
+    await rig.tick()  # one.gcode is sent, the plate is occupied
+    await rig.queue("two.gcode")
+    await rig.queue("three.gcode")
+    async with rig.factory() as db:
+        db.add(KlipperJob(printer_id=rig.pid, filename="held.gcode", stored_path=str(rig.tmp / "h"), size_bytes=1,
+                          print_requested=True, status="held"))
+        await db.commit()
+
+    async def reasons():
+        body = (await async_client.get("/api/v1/klipper-jobs/")).json()
+        return {j["filename"]: (j["waiting_reason"], j["awaiting_plate_clear"], j["printer_name"]) for j in body if j["status"] != "sent"}
+
+    r = await reasons()
+    assert r["two.gcode"] == ("printer_busy", False, "K")  # one.gcode is printing
+    assert r["three.gcode"][0] == "waiting_in_line" and r["held.gcode"][0] == "waiting_for_release"
+
+    rig.post("/sim/finish")
+    rig.post("/sim/restart")
+    await rig.tick()
+    r = await reasons()
+    assert r["two.gcode"] == ("waiting_for_plate_clear", True, "K")  # idle again, but the plate is not confirmed
+    assert r["three.gcode"][0] == "waiting_in_line"
+
+    assert (await async_client.post(f"/api/v1/klipper-jobs/printers/{rig.pid}/plate-cleared")).status_code == 200
+    assert (await reasons())["two.gcode"][0] == "next_in_line"

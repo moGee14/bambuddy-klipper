@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import datetime
 from dataclasses import asdict
 from pathlib import Path
 
@@ -30,8 +31,35 @@ class KlipperJobResponse(BaseModel):
     print_requested: bool
     status: str
     error: str | None = None
+    created_at: datetime | None = None
+    # Filled by the list route: printer name and why the job is not printing yet
+    printer_name: str | None = None
+    waiting_reason: str | None = None
+    # The job waits only for the build-plate confirmation (shows the confirm button)
+    awaiting_plate_clear: bool = False
 
     model_config = {"from_attributes": True}
+
+
+def waiting_reason(job: KlipperJob, awaiting_plate: bool, state, connected: bool) -> str | None:
+    """Why a job is not printing yet, in the words the queue page shows.
+
+    ``state`` is the printer's mapped state (IDLE, RUNNING, ...). Mirrors the dispatcher's
+    rules: it sends only while connected, not printing, and with the plate confirmed.
+    """
+    if job.status == "held":
+        return "waiting_for_release"
+    if job.status != "queued":
+        return None
+    if not connected:
+        return "printer_offline"
+    if state in ("RUNNING", "PAUSE"):
+        return "printer_busy"
+    if state not in ("IDLE", "FINISH", "FAILED"):
+        return "printer_state_unknown"
+    if awaiting_plate:
+        return "waiting_for_plate_clear"
+    return "next_in_line"
 
 
 async def _job_or_404(db: AsyncSession, job_id: int, scope: PrinterScope) -> KlipperJob:
@@ -55,13 +83,37 @@ async def list_jobs(
     printer_scope: PrinterScope = RequestPrinterScope,
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
+    from backend.app.services.printer_manager import printer_manager
+
     query = select(KlipperJob).order_by(KlipperJob.id.desc()).limit(200)
     if printer_id is not None:
         printer_scope.ensure(printer_id)
         query = query.where(KlipperJob.printer_id == printer_id)
     if (clause := printer_scope.where_strict(KlipperJob.printer_id)) is not None:
         query = query.where(clause)
-    return (await db.execute(query)).scalars().all()
+    jobs = (await db.execute(query)).scalars().all()
+    names = dict((await db.execute(select(Printer.id, Printer.name))).all())
+    first_queued: dict[int, int] = {}  # printer id -> id of the job the dispatcher sends next
+    for job in sorted(jobs, key=lambda j: j.id):
+        if job.status == "queued":
+            first_queued.setdefault(job.printer_id, job.id)
+    out = []
+    for job in jobs:
+        status = printer_manager.get_status(job.printer_id)
+        reason = waiting_reason(
+            job,
+            printer_manager.is_awaiting_plate_clear(job.printer_id),
+            getattr(status, "state", None),
+            bool(getattr(status, "connected", False)),
+        )
+        if job.status == "queued" and first_queued.get(job.printer_id) != job.id:
+            reason = "waiting_in_line"  # another job of this printer is sent first
+        item = KlipperJobResponse.model_validate(job)
+        item.printer_name = names.get(job.printer_id)
+        item.waiting_reason = reason
+        item.awaiting_plate_clear = reason == "waiting_for_plate_clear"
+        out.append(item)
+    return out
 
 
 @router.post("/{job_id}/release", response_model=KlipperJobResponse)

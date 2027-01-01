@@ -511,6 +511,12 @@ export interface KlipperJob {
   // held = waits for release, queued = sent when the printer is ready
   status: 'held' | 'queued' | 'sending' | 'sent' | 'failed';
   error: string | null;
+  created_at?: string | null;
+  printer_name?: string | null;
+  // Why the job is not printing yet: waiting_for_release, waiting_for_plate_clear,
+  // printer_busy, printer_offline, printer_state_unknown, waiting_in_line, next_in_line
+  waiting_reason?: string | null;
+  awaiting_plate_clear?: boolean;
 }
 
 export interface Printer {
@@ -6123,7 +6129,8 @@ export const api = {
     }),
 
   // Klipper gateway jobs (modes review / queue)
-  getKlipperJobs: (printerId: number) => request<KlipperJob[]>(`/klipper-jobs/?printer_id=${printerId}`),
+  getKlipperJobs: (printerId?: number) =>
+    request<KlipperJob[]>(printerId === undefined ? '/klipper-jobs/' : `/klipper-jobs/?printer_id=${printerId}`),
   releaseKlipperJob: (jobId: number) => request<KlipperJob>(`/klipper-jobs/${jobId}/release`, { method: 'POST' }),
   deleteKlipperJob: (jobId: number) => request<{ status: string }>(`/klipper-jobs/${jobId}`, { method: 'DELETE' }),
   confirmKlipperPlateCleared: (printerId: number) =>

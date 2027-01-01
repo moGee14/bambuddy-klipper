@@ -75,6 +75,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { KlipperQueueSection } from '../components/KlipperQueueSection';
 import { PipelineRunsView } from './PipelineRunsPage';
 import { type TimeFormat, formatETA, formatDuration, formatRelativeTime, parseUTCDate } from '../utils/date';
 import { getBedTypeInfo } from '../utils/bedType';
@@ -3074,6 +3075,8 @@ export function QueuePage() {
           ))}
         </div>
       )}
+
+      {activeTab === 'queue' && <KlipperQueueSection />}
 
       {activeTab === 'queue' && gateBlockedModels.length > 0 && hasPermission('queue:update_all' as Permission) && (
         <div className="mb-4 space-y-2">
