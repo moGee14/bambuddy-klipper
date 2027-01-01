@@ -9,9 +9,10 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.core.auth import RequirePrinterPermissionIfAuthEnabled
+from backend.app.core.auth import RequestPrinterScope, RequirePermissionIfAuthEnabled, RequirePrinterPermissionIfAuthEnabled
 from backend.app.core.database import get_db
 from backend.app.core.permissions import Permission
+from backend.app.core.printer_scope import PrinterScope
 from backend.app.models.klipper_job import KlipperJob
 from backend.app.models.printer import Printer
 
@@ -30,9 +31,16 @@ class KlipperJobResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
-async def _job_or_404(db: AsyncSession, job_id: int) -> KlipperJob:
+async def _job_or_404(db: AsyncSession, job_id: int, scope: PrinterScope) -> KlipperJob:
+    """The job, or 404 when it does not exist or belongs to a printer outside the caller's scope.
+
+    Job routes have ``{job_id}`` in the path, not ``{printer_id}``, so the path-based
+    ``RequirePrinterPermissionIfAuthEnabled`` cannot be used on them (it demands a
+    ``printer_id`` parameter and answered 422 "Field required"). The scope is checked here
+    against the printer the job belongs to instead.
+    """
     job = await db.get(KlipperJob, job_id)
-    if job is None:
+    if job is None or not scope.allows(job.printer_id):
         raise HTTPException(404, "Job not found")
     return job
 
@@ -40,23 +48,28 @@ async def _job_or_404(db: AsyncSession, job_id: int) -> KlipperJob:
 @router.get("/", response_model=list[KlipperJobResponse])
 async def list_jobs(
     printer_id: int | None = None,
-    _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_READ),
+    _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_READ),
+    printer_scope: PrinterScope = RequestPrinterScope,
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     query = select(KlipperJob).order_by(KlipperJob.id.desc()).limit(200)
     if printer_id is not None:
+        printer_scope.ensure(printer_id)
         query = query.where(KlipperJob.printer_id == printer_id)
+    if (clause := printer_scope.where_strict(KlipperJob.printer_id)) is not None:
+        query = query.where(clause)
     return (await db.execute(query)).scalars().all()
 
 
 @router.post("/{job_id}/release", response_model=KlipperJobResponse)
 async def release_job(
     job_id: int,
-    _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    printer_scope: PrinterScope = RequestPrinterScope,
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Approve a held job: it is sent as soon as the printer is ready."""
-    job = await _job_or_404(db, job_id)
+    job = await _job_or_404(db, job_id, printer_scope)
     if job.status not in ("held", "failed"):
         raise HTTPException(409, f"Job is {job.status}, not releasable")
     job.status, job.error, job.print_requested = "queued", None, True
@@ -68,10 +81,11 @@ async def release_job(
 @router.delete("/{job_id}")
 async def delete_job(
     job_id: int,
-    _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    printer_scope: PrinterScope = RequestPrinterScope,
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
-    job = await _job_or_404(db, job_id)
+    job = await _job_or_404(db, job_id, printer_scope)
     if job.status == "sending":
         raise HTTPException(409, "Job is being sent")
     Path(job.stored_path).unlink(missing_ok=True)
