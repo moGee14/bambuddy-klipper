@@ -53,7 +53,12 @@ class QueueingHandler:
             return "disconnected"
 
     async def accept_upload(
-        self, path: Path, filename: str, print_requested: bool, directory: str | None = None
+        self,
+        path: Path,
+        filename: str,
+        print_requested: bool,
+        directory: str | None = None,
+        plateindex: str | None = None,
     ) -> UploadOutcome:
         # uuid prefix: two uploads of "part.gcode" must not overwrite each other
         target = spool_dir(self.printer_id) / f"{uuid.uuid4().hex[:8]}-{filename}"
@@ -67,6 +72,7 @@ class QueueingHandler:
                     stored_path=str(target),
                     size_bytes=target.stat().st_size,
                     print_requested=print_requested,
+                    plateindex=plateindex,
                     status=status,
                 )
             )

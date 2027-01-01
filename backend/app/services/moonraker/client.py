@@ -180,13 +180,21 @@ class MoonrakerClient:
     # ------------------------------------------------------------------ commands
 
     def upload_file(
-        self, path: Path, remote_name: str | None = None, *, print_after: bool = False, directory: str | None = None
+        self,
+        path: Path,
+        remote_name: str | None = None,
+        *,
+        print_after: bool = False,
+        directory: str | None = None,
+        plateindex: str | None = None,
     ) -> dict:
         """Upload G-code into the ``gcodes`` root (optionally a sub-directory).
         Returns Moonraker's reply (``item.path`` etc.)."""
         form = {"root": "gcodes", "print": "true" if print_after else "false"}
         if directory:
             form["path"] = directory
+        if plateindex:  # plate of a 3MF to print; servers without 3MF support ignore it
+            form["plateindex"] = plateindex
         with path.open("rb") as fh:
             resp = self._http.post(
                 "/server/files/upload",

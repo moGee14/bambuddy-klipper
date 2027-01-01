@@ -57,7 +57,12 @@ class GatewayHandler(Protocol):
     def klippy_state(self) -> str: ...
 
     async def accept_upload(
-        self, path: Path, filename: str, print_requested: bool, directory: str | None = None
+        self,
+        path: Path,
+        filename: str,
+        print_requested: bool,
+        directory: str | None = None,
+        plateindex: str | None = None,
     ) -> UploadOutcome: ...
 
     async def start_print(self, filename: str, plateindex: str | None = None) -> bool: ...
@@ -76,10 +81,20 @@ class ForwardingHandler:
             return "disconnected"
 
     async def accept_upload(
-        self, path: Path, filename: str, print_requested: bool, directory: str | None = None
+        self,
+        path: Path,
+        filename: str,
+        print_requested: bool,
+        directory: str | None = None,
+        plateindex: str | None = None,
     ) -> UploadOutcome:
         reply = await asyncio.to_thread(
-            self._client.upload_file, path, filename, print_after=print_requested, directory=directory
+            self._client.upload_file,
+            path,
+            filename,
+            print_after=print_requested,
+            directory=directory,
+            plateindex=plateindex,
         )
         stored = (reply.get("item") or {}).get("path") or (f"{directory}/{filename}" if directory else filename)
         return UploadOutcome(stored_path=stored, started=bool(reply.get("print_started")))
@@ -134,6 +149,50 @@ def create_gateway_app(
     async def roots():
         return {"result": [{"name": _ROOT, "permissions": "rw", "path": _ROOT}]}
 
+    async def _receive_upload(
+        file: UploadFile, print_flag: str, plateindex: str | None, subdir: str | None
+    ) -> tuple[UploadOutcome, str, int]:
+        """Common upload path of the Moonraker and OctoPrint endpoints: every slicer upload,
+        whatever its API dialect and whether or not it asks to print, ends in the handler, so
+        review and queue modes cannot be bypassed by choosing another endpoint."""
+        name = _safe_name(file.filename)
+        print_requested = print_flag.strip().lower() == "true"
+        directory = _safe_relpath(subdir) if subdir else None
+        plate = plateindex.strip() if plateindex and plateindex.strip() else None
+
+        # Spool to a private temp dir under the sanitized name; the handler owns the copy after this.
+        with tempfile.TemporaryDirectory(prefix="bb-moonraker-") as tmp:
+            spooled = Path(tmp) / name
+            with spooled.open("wb") as out:
+                shutil.copyfileobj(file.file, out)
+            outcome = await handler.accept_upload(spooled, name, print_requested, directory, plate)
+            size = spooled.stat().st_size
+        return outcome, name, size
+
+    @app.get("/api/version")
+    async def octoprint_version():
+        # OctoPrint host type in Orca: only checks that "api" exists and, if "text" is given,
+        # that it starts with "OctoPrint". Moonraker's own OctoPrint emulation answers alike.
+        return {"api": "0.1", "server": "1.5.0", "text": "OctoPrint (Bambuddy Klipper gateway)"}
+
+    @app.post("/api/files/local", status_code=201)
+    async def octoprint_upload(
+        file: UploadFile = File(...),
+        print: str = Form("false"),  # noqa: A002  (name fixed by the OctoPrint API)
+        plateindex: str | None = Form(None),
+        path: str | None = Form(None),
+        select: str | None = Form(None),  # OctoPrint's "select" (load without printing); no meaning here
+    ):
+        outcome, name, _ = await _receive_upload(file, print, plateindex, path)
+        return {
+            "files": {
+                "local": {"name": name, "path": outcome.stored_path, "origin": "local", "refs": {}},
+            },
+            "done": True,
+            "print_started": outcome.started,
+            "print_queued": outcome.queued,
+        }
+
     @app.post("/server/files/upload", status_code=201)
     async def upload(
         file: UploadFile = File(...),
@@ -144,17 +203,7 @@ def create_gateway_app(
     ):
         if root != _ROOT:
             raise HTTPException(400, f"unsupported root {root!r}")
-        name = _safe_name(file.filename)
-        print_requested = print.strip().lower() == "true"
-        directory = _safe_relpath(path) if path else None
-
-        # Spool to a private temp dir under the sanitized name; the handler owns the copy after this.
-        with tempfile.TemporaryDirectory(prefix="bb-moonraker-") as tmp:
-            path = Path(tmp) / name
-            with path.open("wb") as out:
-                shutil.copyfileobj(file.file, out)
-            outcome = await handler.accept_upload(path, name, print_requested, directory)
-            size = path.stat().st_size
+        outcome, _, size = await _receive_upload(file, print, plateindex, path)
         # Bare object, as real Moonraker's FileUploadHandler answers.
         return {
             "item": {

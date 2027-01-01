@@ -25,7 +25,7 @@ class _Client:
     def server_info(self):
         return {"klippy_state": "ready"}
 
-    def upload_file(self, path: Path, remote_name=None, *, print_after=False, directory=None):
+    def upload_file(self, path: Path, remote_name=None, *, print_after=False, directory=None, plateindex=None):
         assert path.exists()
         if self.fail:
             raise RuntimeError("printer busy")
@@ -158,3 +158,52 @@ async def test_qidi_agent_flow_directory_and_plateindex(env):
     await disp.dispatch_once()
     assert client.uploads == [("plate.gcode.3mf", False)]
     assert client.started == [("orca/plate.gcode.3mf", "2")]
+
+
+def _octoprint_upload(app, name="o.gcode", print_flag="true", path="", plateindex=None):
+    data = {"print": print_flag, "path": path}
+    if plateindex:
+        data["plateindex"] = plateindex
+    with TestClient(app) as c:
+        return c.post("/api/files/local", data=data, files={"file": (name, b"G28\n")})
+
+
+@pytest.mark.asyncio
+async def test_octoprint_upload_cannot_bypass_review(env):
+    """print=true through the OctoPrint endpoint must be held exactly like the Moonraker one."""
+    factory, pid = env
+    client = _Client()
+    app = create_gateway_app(QueueingHandler(pid, client, factory, auto_dispatch=False))
+    r = _octoprint_upload(app)
+    assert r.status_code == 201 and r.json()["print_queued"] is True and r.json()["print_started"] is False
+    (job,) = await _jobs(factory)
+    assert job.status == "held"
+    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    await disp.dispatch_once()
+    assert client.uploads == [] and client.started == []
+
+
+@pytest.mark.asyncio
+async def test_octoprint_upload_queues_and_keeps_plateindex(env):
+    factory, pid = env
+    client = _Client("IDLE")
+    app = create_gateway_app(QueueingHandler(pid, client, factory, auto_dispatch=True))
+    assert _octoprint_upload(app, "p.gcode.3mf", plateindex="3", path="orca").status_code == 201
+    (job,) = await _jobs(factory)
+    assert job.status == "queued" and job.plateindex == "3" and job.filename == "orca/p.gcode.3mf"
+    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    await disp.dispatch_once()
+    assert client.started == [("orca/p.gcode.3mf", "3")]
+
+
+@pytest.mark.asyncio
+async def test_octoprint_plain_upload_is_held_in_queue_mode(env):
+    """Orca 'Upload' (print=false) only stores the file; it must not start by itself."""
+    factory, pid = env
+    client = _Client("IDLE")
+    app = create_gateway_app(QueueingHandler(pid, client, factory, auto_dispatch=True))
+    body = _octoprint_upload(app, print_flag="false").json()
+    assert body["print_queued"] is False
+    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    await disp.dispatch_once()
+    assert client.uploads == []

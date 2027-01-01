@@ -138,7 +138,7 @@ def test_queued_outcome_reports_print_queued():
         def klippy_state(self):
             return "ready"
 
-        async def accept_upload(self, path, filename, print_requested, directory=None):
+        async def accept_upload(self, path, filename, print_requested, directory=None, plateindex=None):
             return UploadOutcome(stored_path=filename, queued=print_requested)
 
         async def start_print(self, filename, plateindex=None):
@@ -147,3 +147,45 @@ def test_queued_outcome_reports_print_queued():
     c = TestClient(create_gateway_app(Queueing()))
     body = c.post("/server/files/upload", data={"print": "true"}, files={"file": ("q.gcode", b"x")}).json()
     assert body["print_queued"] is True and body["print_started"] is False
+
+
+# --- OctoPrint host type (OrcaSlicer src/slic3r/Utils/OctoPrint.cpp) -------------------------
+
+
+def test_octoprint_connection_test_matches_orca(chain):
+    """Orca: GET api/version; needs JSON key "api"; "text", if present, must start with "OctoPrint"."""
+    _, url = chain
+    body = httpx.get(f"{url}/api/version", headers=H).json()
+    assert "api" in body and body["text"].startswith("OctoPrint")
+    assert httpx.get(f"{url}/api/version").status_code == 401  # key required like everywhere else
+
+
+def test_octoprint_upload_and_print_forwards(chain):
+    """Orca's form: print, path (empty when no sub-directory), file [, plateindex]."""
+    fake, url = chain
+    r = httpx.post(
+        f"{url}/api/files/local",
+        headers=H,
+        data={"print": "true", "path": ""},
+        files={"file": ("benchy.gcode", b"G28\n")},
+    )
+    assert r.status_code == 201, r.text
+    assert r.json()["files"]["local"]["name"] == "benchy.gcode"
+    assert fake.files["benchy.gcode"] == b"G28\n"
+    assert fake.started == ["benchy.gcode"]
+
+
+def test_octoprint_upload_without_print_only_stores(chain):
+    fake, url = chain
+    httpx.post(
+        f"{url}/api/files/local", headers=H, data={"print": "false", "path": ""}, files={"file": ("a.gcode", b"x")}
+    )
+    assert "a.gcode" in fake.files and fake.started == []
+
+
+def test_octoprint_upload_rejects_traversal(chain):
+    _, url = chain
+    r = httpx.post(
+        f"{url}/api/files/local", headers=H, data={"print": "false", "path": "../../etc"}, files={"file": ("a.gcode", b"x")}
+    )
+    assert r.status_code == 400
