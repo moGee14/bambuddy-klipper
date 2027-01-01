@@ -65,6 +65,8 @@ _INTERNAL_FILE_PREFIXES = ("/userdata/",)
 # own explanation and its own advice. Keep them stable.
 REASON_INTERNAL_STORAGE = "internal_storage"
 REASON_NO_EXTERNAL_STORAGE = "no_external_storage"
+# Klipper printers have no Bambu FTPS service at all: the print file never comes from there.
+REASON_NO_FTPS = "no_ftps"
 
 # Same verdict as REASON_INTERNAL_STORAGE, different cause -- and the cause is
 # the whole of the advice. `brtc://emmc/<name>` is a *dispatch* that chose
@@ -280,6 +282,8 @@ def _internal_reason(project_url: str | None) -> str:
 def _verdict(project_url: str | None, state: object | None) -> StorageVerdict:
     if state is None:
         return _REACHABLE
+    if getattr(state, "ftp_supported", True) is False:
+        return StorageVerdict(reachable=False, reason=REASON_NO_FTPS)
 
     # Strongest signal, and specific to the print in question: the dispatcher
     # named the destination.

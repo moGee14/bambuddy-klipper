@@ -205,3 +205,24 @@ async def test_led_light_retries_without_white_when_channels_unknown(async_clien
     assert (await async_client.post(_url(printer, "chamber-light?on=true"))).status_code == 200
     assert sim.light_on is True
     assert "WHITE" in sim.scripts[-2] and "WHITE" not in sim.scripts[-1]  # refused, then RGB only
+
+
+async def test_simulated_print_advances_with_layers_and_finishes(async_client, connect, start_sim):
+    printer, sim = await connect(light=None, total_seconds=2.0, total_layers=10)
+    sim.files["cube.gcode"] = b"G28"
+    import httpx
+
+    port = printer.backend_port
+    httpx.post(f"http://127.0.0.1:{port}/printer/print/start", json={"filename": "cube.gcode"})
+    seen = []
+    for _ in range(60):
+        st = await _status(async_client, printer)
+        seen.append((st["state"], st["progress"], st["layer_num"], st["total_layers"]))
+        if st["state"] == "FINISH":
+            break
+        time.sleep(0.2)
+    assert seen[-1][0] == "FINISH" and seen[-1][1] == 100
+    running = [x for x in seen if x[0] == "RUNNING"]
+    assert running and all(x[3] == 10 for x in running)
+    assert len({x[1] for x in running}) > 1  # progress moved on its own
+    assert max(x[2] for x in running) >= 2

@@ -1,6 +1,7 @@
 """Uploads held or queued by a Klipper printer's gateway (modes ``review`` / ``queue``)."""
 
 import asyncio
+import logging
 from dataclasses import asdict
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from backend.app.core.permissions import Permission
 from backend.app.core.printer_scope import PrinterScope
 from backend.app.models.klipper_job import KlipperJob
 from backend.app.models.printer import Printer
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/klipper-jobs", tags=["klipper-jobs"])
 
@@ -100,14 +103,17 @@ async def plate_cleared(
     _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
-    """Confirm the build plate is empty: lets the queue start one job from FINISH/FAILED."""
-    from backend.app.services.moonraker_gateway.service import klipper_gateway_service
+    """Confirm the build plate is empty: lowers the persistent flag, so the queue may start one job."""
+    from backend.app.services.printer_manager import printer_manager
 
     if await db.get(Printer, printer_id) is None:
         raise HTTPException(404, "Printer not found")
-    if klipper_gateway_service.dispatcher is None:
-        raise HTTPException(503, "Job dispatcher not running")
-    klipper_gateway_service.dispatcher.confirm_plate_cleared(printer_id)
+    state = printer_manager.get_status(printer_id)
+    if state is not None and state.state in ("RUNNING", "PAUSE"):
+        # The plate is in use; a confirmation now would be a misclick and would release the next job.
+        raise HTTPException(409, "The printer is printing; the plate cannot be confirmed clear")
+    logger.info("Plate confirmed clear for Klipper printer %s via the API", printer_id)
+    printer_manager.set_awaiting_plate_clear(printer_id, False)
     return {"status": "ok"}
 
 

@@ -1561,6 +1561,8 @@ class PrinterState:
     # Klipper printers only (left at their defaults on Bambu): speed factor in percent
     # (M220 / gcode_move.speed_factor) and the detected feature set the card gates its controls on.
     speed_percent: int | None = None
+    # False for backends without Bambu's FTPS service (Klipper): no 3MF download, no SD cleanup
+    ftp_supported: bool = True
     backend_features: dict = field(default_factory=dict)
     # Left auxiliary part cooling fan (optional accessory on P2S/X2D). Reported ONLY
     # via device.airduct.parts (decoded part id 10 = FAN_REMOTE_COOLING_1 in Bambu

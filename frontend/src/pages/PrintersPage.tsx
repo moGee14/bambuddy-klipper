@@ -6029,11 +6029,15 @@ function PrinterCard({
                                       G-code sent over MQTT, so manual moves can drive past the
                                       travel limits and cause a collision. Not fixable from our
                                       side — warn prominently. */}
-                                  <div className="flex items-start gap-1.5 bg-yellow-500/10 px-3 py-2 text-[length:var(--pc-t11,11px)] leading-snug text-yellow-700 dark:text-yellow-400">
-                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                    <span>{t('printers.bedJog.limitWarning')}</span>
-                                  </div>
-                                  <div className="h-px bg-bambu-dark-tertiary" />
+                                  {!isKlipper && (
+                                    <>
+                                      <div className="flex items-start gap-1.5 bg-yellow-500/10 px-3 py-2 text-[length:var(--pc-t11,11px)] leading-snug text-yellow-700 dark:text-yellow-400">
+                                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                        <span>{t('printers.bedJog.limitWarning')}</span>
+                                      </div>
+                                      <div className="h-px bg-bambu-dark-tertiary" />
+                                    </>
+                                  )}
                                   <div className="flex justify-center px-3 py-2.5">
                                     <div className="flex items-center justify-center gap-3">
                                     <div className="grid grid-cols-3 gap-1">

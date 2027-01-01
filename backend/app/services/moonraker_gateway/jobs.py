@@ -4,10 +4,14 @@ The slicer-facing side (``QueueingHandler``) spools an uploaded file to disk and
 records a ``KlipperJob``. The printer-facing side (``KlipperJobDispatcher``) sends
 queued jobs to the real printer when it is ready.
 
-Plate-clear safety: after a print Klipper stays in ``complete`` (FINISH) until the
-next job, and nothing tells Bambuddy the part was removed. The dispatcher therefore
-starts the next job by itself only from IDLE. From FINISH/FAILED it waits until
-someone calls ``confirm_plate_cleared`` (API or UI), which releases exactly one job.
+Plate-clear safety: nothing tells Bambuddy that a finished part was removed, and
+Klipper's own state cannot be trusted for it (a restart turns ``complete`` into
+``standby``, ``cancelled`` reads as idle). The gate is therefore Bambuddy's persistent
+"awaiting plate clear" flag (``printer_manager``): it is raised by every sign of a job
+(the client reports printing, paused, complete, cancelled, error), survives restarts, and
+only an explicit confirmation lowers it. The dispatcher starts a job only when the flag is
+down and the printer is connected and not printing; it raises the flag again when it sends
+one, so every confirmation releases exactly one job. In doubt it waits.
 """
 
 from __future__ import annotations
@@ -27,8 +31,8 @@ from backend.app.services.moonraker_gateway.gateway import UploadOutcome
 
 logger = logging.getLogger(__name__)
 
-_READY_STATES = {"IDLE"}
-_NEEDS_PLATE_CLEAR = {"FINISH", "FAILED"}
+# States a job may be sent from (once the plate is confirmed). RUNNING, PAUSE and unknown never are.
+_READY_STATES = {"IDLE", "FINISH", "FAILED"}
 
 
 def spool_dir(printer_id: int) -> Path:
@@ -112,7 +116,6 @@ class KlipperJobDispatcher:
         self._printer_manager = printer_manager
         self._interval = interval
         self._task: asyncio.Task | None = None
-        self._plate_cleared: set[int] = set()  # printer ids released for one dispatch from FINISH/FAILED
 
     def start(self) -> None:
         if self._task is None:
@@ -128,7 +131,9 @@ class KlipperJobDispatcher:
             self._task = None
 
     def confirm_plate_cleared(self, printer_id: int) -> None:
-        self._plate_cleared.add(printer_id)
+        """The user says the plate is empty: lowers the persistent flag (the only way it goes down)."""
+        logger.info("Plate confirmed clear for Klipper printer %s", printer_id)
+        self._printer_manager.set_awaiting_plate_clear(printer_id, False)
 
     async def _loop(self) -> None:
         while True:
@@ -150,12 +155,10 @@ class KlipperJobDispatcher:
         client = self._printer_manager.get_client(printer_id)
         if client is None or not client.state.connected:
             return
-        state = client.state.state
-        if state in _NEEDS_PLATE_CLEAR:
-            if printer_id not in self._plate_cleared:
-                return
-        elif state not in _READY_STATES:
+        if client.state.state not in _READY_STATES:
             return  # printing, paused or unknown
+        if self._printer_manager.is_awaiting_plate_clear(printer_id):
+            return  # a part may be on the plate: wait for the explicit confirmation
 
         async with self._session_factory() as db:
             job = (
@@ -172,7 +175,9 @@ class KlipperJobDispatcher:
             job_id, stored, plateindex = job.id, Path(job.stored_path), job.plateindex
             directory, _, name = job.filename.rpartition("/")
 
-        self._plate_cleared.discard(printer_id)
+        # This confirmation is used up by the job about to start; the plate is occupied again
+        # from here on (also when the start fails: one more click beats a collision).
+        self._printer_manager.set_awaiting_plate_clear(printer_id, True)
         error: str | None = None
         try:
             # Upload first, then start explicitly: the start call carries the plate index of a 3MF,

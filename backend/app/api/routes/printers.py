@@ -4006,6 +4006,8 @@ async def clear_plate(
     # but the awaiting flag persists, and the user still needs a way to ack it (#961).
     state = printer_manager.get_status(printer_id)
     awaiting = printer_manager.is_awaiting_plate_clear(printer_id)
+    if printer.backend_type == "klipper" and state is not None and state.state in ("RUNNING", "PAUSE"):
+        raise HTTPException(409, "The printer is printing; the plate cannot be confirmed clear")
     if not awaiting and (not state or state.state not in ("FINISH", "FAILED")):
         raise HTTPException(
             400,

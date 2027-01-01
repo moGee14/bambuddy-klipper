@@ -88,17 +88,23 @@ class MoonrakerClient:
         on_print_complete: Callable[[dict], None] | None = None,
         transport: httpx.BaseTransport | None = None,
         light_object: str | None = None,
+        on_plate_occupied: Callable[[str], None] | None = None,
     ):
         self.base_url = f"http://{host}:{port}"
         self._light_override = light_object or None
         # Message of the last failed Moonraker call (Klipper's own wording, e.g. "Must home axis first")
         self.last_error: str | None = None
+        # Raw print_stats.state as Klipper names it ("standby", "printing", "complete", "cancelled", ...).
+        # Unlike the mapped state this keeps "cancelled" apart from "standby". None = not seen yet.
+        self.raw_state: str | None = None
+        # Called (with a reason) whenever a part may be on the build plate; see _check_plate_occupied.
+        self._on_plate_occupied = on_plate_occupied
         # Whether the light object has a white channel (RGBW); None until its colour data was seen
         self._light_white: bool | None = None
         self._features: kfeatures.KlipperFeatures | None = None  # detected on first successful poll
         self._names_by_id: dict[int, str] = {}  # skip-object ids -> Klipper object names
         self.poll_interval = poll_interval
-        self.state = PrinterState()
+        self.state = PrinterState(ftp_supported=False)
         self._on_state_change = on_state_change
         self._on_print_start = on_print_start
         self._on_print_complete = on_print_complete
@@ -158,7 +164,9 @@ class MoonrakerClient:
             query += "&" + quote(self._features.light)
         status = self._get(f"/printer/objects/query?{query}")["result"]["status"]
         previous = self.state.state
+        previous_raw = self.raw_state
         self._apply_status(status)
+        self._check_plate_occupied(previous_raw, self.raw_state)
         self.state.connected = True
         self._notify_state()
         self._fire_transitions(previous, self.state.state)
@@ -167,6 +175,7 @@ class MoonrakerClient:
     def _apply_status(self, status: dict) -> None:
         st = self.state
         stats = status.get("print_stats", {})
+        self.raw_state = stats.get("state") or self.raw_state
         st.state = _STATE_MAP.get(stats.get("state", ""), "unknown")
         filename = stats.get("filename") or None
         st.gcode_file = filename
@@ -224,6 +233,26 @@ class MoonrakerClient:
                 st.printable_objects = printable
                 st.skipped_objects = skipped
                 self._names_by_id = {i: o["name"] for i, o in printable.items()}
+
+    def _check_plate_occupied(self, previous: str | None, current: str | None) -> None:
+        """Tell the owner when a part may be on the plate, whatever the reported state says.
+
+        Klipper forgets a finished print on restart (``complete`` becomes ``standby``) and
+        reports ``cancelled`` like idle, so the reported state cannot decide whether the
+        plate is free. Instead every sign of a job raises the owner's persistent
+        "awaiting plate clear" flag, and only an explicit confirmation lowers it:
+
+        * ``printing`` / ``paused``: on every poll (a confirmation during a print does not stick);
+        * ``complete`` / ``cancelled`` / ``error``: when entered, and when first seen
+          (Bambuddy started after the print ended; asking again is the safe side).
+        Anything else, including ``standby`` after a restart, changes nothing.
+        """
+        if self._on_plate_occupied is None or current is None:
+            return
+        if current in ("printing", "paused"):
+            self._on_plate_occupied(f"print {current}")
+        elif current in ("complete", "cancelled", "error") and current != previous:
+            self._on_plate_occupied(f"print {current}" + (" (first seen)" if previous is None else ""))
 
     def _fire_transitions(self, previous: str, current: str) -> None:
         if previous == current:

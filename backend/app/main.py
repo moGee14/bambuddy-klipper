@@ -6237,7 +6237,8 @@ async def on_print_start(printer_id: int, data: dict):
         logger.info(
             f"[PLATE CHECK] printer_id={printer_id}, plate_detection_enabled={printer.plate_detection_enabled if printer else 'NO PRINTER'}"
         )
-        if printer and printer.plate_detection_enabled:
+        # Plate detection reads a Bambu camera frame; Klipper printers have none of that.
+        if printer and printer.plate_detection_enabled and getattr(printer, "backend_type", None) != "klipper":
             logger.info("[PLATE CHECK] ENTERING plate detection code for printer %s", printer_id)
             # Release the pooled DB connection before the plate-detection camera
             # work (a 2.5s light-settle sleep + FTP/camera capture). Only the
@@ -10348,7 +10349,8 @@ async def _cleanup_sd_card_after_print(
                     archive_row = await db.execute(select(PrintArchive.filename).where(PrintArchive.id == archive_id))
                     archive_filename = archive_row.scalar_one_or_none()
 
-            if printer:
+            # Klipper keeps the file in its own gcodes folder; nothing to delete over Bambu FTP.
+            if printer and getattr(printer, "backend_type", None) != "klipper":
                 from backend.app.services.bambu_ftp import DeleteResult, delete_file_async
                 from backend.app.utils.filename import derive_remote_filename
 
@@ -10566,7 +10568,12 @@ async def _close_out_print(printer_id: int, data: dict):
     _final_status = data.get("status", "completed")
     # A successful job whose file clears its own plate leaves nothing to confirm (#3576);
     # a failure or cancel still raises the gate, and a printer set to always require it (#2860) still waits.
-    _job_clears_plate = _final_status == "completed" and await _finishing_job_clears_plate(printer_id, data)
+    # Klipper printers never clear the plate by themselves: only an explicit confirmation lowers the gate.
+    _job_clears_plate = (
+        _final_status == "completed"
+        and not printer_manager.is_klipper(printer_id)
+        and await _finishing_job_clears_plate(printer_id, data)
+    )
     if _final_status in ("completed", "failed", "aborted", "cancelled"):
         if _job_clears_plate and await _job_skips_plate_confirmation(printer_id):
             # (#3576) Dispatch clears the gate at start, so a gate that is up at a positively
@@ -11752,6 +11759,10 @@ async def _close_out_print(printer_id: int, data: dict):
                 ).scalar_one_or_none()
 
             if not printer or not archive:
+                return None
+            # Without an external camera a Klipper printer has nothing to take a photo with
+            # (the fallback below is Bambu's RTSP stream).
+            if getattr(printer, "backend_type", None) == "klipper" and not (printer.external_camera_enabled and printer.external_camera_url):
                 return None
 
             import uuid

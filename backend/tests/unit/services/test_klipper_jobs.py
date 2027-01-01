@@ -15,6 +15,22 @@ from backend.app.services.moonraker_gateway import jobs as jobs_mod
 from backend.app.services.moonraker_gateway.jobs import KlipperJobDispatcher, QueueingHandler
 
 
+class _Manager:
+    """printer_manager stand-in: the client and the persistent awaiting-plate-clear flag."""
+
+    def __init__(self, client, awaiting=False):
+        self._client, self.awaiting = client, awaiting
+
+    def get_client(self, _printer_id):
+        return self._client
+
+    def is_awaiting_plate_clear(self, _printer_id):
+        return self.awaiting
+
+    def set_awaiting_plate_clear(self, _printer_id, awaiting):
+        self.awaiting = awaiting
+
+
 class _Client:
     def __init__(self, state="IDLE"):
         self.state = SimpleNamespace(connected=True, state=state)
@@ -69,7 +85,7 @@ async def test_review_mode_holds_until_released(env):
     (job,) = await _jobs(factory)
     assert job.status == "held" and Path(job.stored_path).exists()
 
-    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    disp = KlipperJobDispatcher(factory, _Manager(client))
     await disp.dispatch_once()
     assert client.uploads == []  # held jobs are never sent by themselves
 
@@ -80,7 +96,7 @@ async def test_queue_mode_dispatches_when_idle(env):
     client = _Client("IDLE")
     app = create_gateway_app(QueueingHandler(pid, client, factory, auto_dispatch=True))
     _upload(app, "one.gcode")
-    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    disp = KlipperJobDispatcher(factory, _Manager(client))
     await disp.dispatch_once()
     assert client.uploads == [("one.gcode", False)] and client.started == [("one.gcode", None)]
     (job,) = await _jobs(factory)
@@ -91,17 +107,20 @@ async def test_queue_mode_dispatches_when_idle(env):
 async def test_queue_waits_for_plate_clear_after_finish(env):
     factory, pid = env
     client = _Client("FINISH")
+    manager = _Manager(client, awaiting=True)  # the finish raised the persistent flag
     app = create_gateway_app(QueueingHandler(pid, client, factory, auto_dispatch=True))
     _upload(app, "one.gcode")
     _upload(app, "two.gcode")
-    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    disp = KlipperJobDispatcher(factory, manager)
 
     await disp.dispatch_once()
     assert client.uploads == []  # part may still be on the bed
 
     disp.confirm_plate_cleared(pid)
+    assert manager.awaiting is False
     await disp.dispatch_once()
     assert client.uploads == [("one.gcode", False)]  # exactly one job per confirmation
+    assert manager.awaiting is True  # the plate is occupied again
     await disp.dispatch_once()
     assert len(client.uploads) == 1
 
@@ -112,13 +131,24 @@ async def test_queue_waits_for_plate_clear_after_finish(env):
 
 
 @pytest.mark.asyncio
+async def test_reported_idle_does_not_release_a_raised_flag(env):
+    """Klipper reports standby after a restart; only the persistent flag decides."""
+    factory, pid = env
+    client = _Client("IDLE")
+    manager = _Manager(client, awaiting=True)
+    _upload(create_gateway_app(QueueingHandler(pid, client, factory, auto_dispatch=True)), "one.gcode")
+    await KlipperJobDispatcher(factory, manager).dispatch_once()
+    assert client.uploads == []
+
+
+@pytest.mark.asyncio
 async def test_failed_send_is_recorded_and_retryable(env):
     factory, pid = env
     client = _Client()
     client.fail = True
     app = create_gateway_app(QueueingHandler(pid, client, factory, auto_dispatch=True))
     _upload(app)
-    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    disp = KlipperJobDispatcher(factory, _Manager(client))
     await disp.dispatch_once()
     (job,) = await _jobs(factory)
     assert job.status == "failed" and "busy" in job.error and Path(job.stored_path).exists()
@@ -154,7 +184,7 @@ async def test_qidi_agent_flow_directory_and_plateindex(env):
         assert r["item"]["path"] == "orca/plate.gcode.3mf"  # the agent checks exactly this
         assert c.post("/printer/print/start", json={"filename": "orca/plate.gcode.3mf", "plateindex": "2"}).status_code == 200
         assert c.post("/server/files/upload", data={"path": "../x"}, files={"file": ("a.gcode", b"x")}).status_code == 400
-    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    disp = KlipperJobDispatcher(factory, _Manager(client))
     await disp.dispatch_once()
     assert client.uploads == [("plate.gcode.3mf", False)]
     assert client.started == [("orca/plate.gcode.3mf", "2")]
@@ -178,7 +208,7 @@ async def test_octoprint_upload_cannot_bypass_review(env):
     assert r.status_code == 201 and r.json()["print_queued"] is True and r.json()["print_started"] is False
     (job,) = await _jobs(factory)
     assert job.status == "held"
-    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    disp = KlipperJobDispatcher(factory, _Manager(client))
     await disp.dispatch_once()
     assert client.uploads == [] and client.started == []
 
@@ -191,7 +221,7 @@ async def test_octoprint_upload_queues_and_keeps_plateindex(env):
     assert _octoprint_upload(app, "p.gcode.3mf", plateindex="3", path="orca").status_code == 201
     (job,) = await _jobs(factory)
     assert job.status == "queued" and job.plateindex == "3" and job.filename == "orca/p.gcode.3mf"
-    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    disp = KlipperJobDispatcher(factory, _Manager(client))
     await disp.dispatch_once()
     assert client.started == [("orca/p.gcode.3mf", "3")]
 
@@ -204,6 +234,6 @@ async def test_octoprint_plain_upload_is_held_in_queue_mode(env):
     app = create_gateway_app(QueueingHandler(pid, client, factory, auto_dispatch=True))
     body = _octoprint_upload(app, print_flag="false").json()
     assert body["print_queued"] is False
-    disp = KlipperJobDispatcher(factory, SimpleNamespace(get_client=lambda i: client))
+    disp = KlipperJobDispatcher(factory, _Manager(client))
     await disp.dispatch_once()
     assert client.uploads == []

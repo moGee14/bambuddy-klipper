@@ -8,12 +8,15 @@ state machine behind them, so controls can be exercised without a printer:
     gcode_move, fan, and optionally exclude_object and one light object
   * G-code via /printer/gcode/script: M104 M140 M106 M107 M220 SET_PIN SET_LED
     EXCLUDE_OBJECT G28 G91 G1 G90 (the rest is accepted and ignored)
+  * test helpers: /sim/finish /sim/restart /sim/error /sim/offline?on= /sim/start-local?name=
   * uploads (/server/files/upload, /api/files/local), /printer/print/start|pause|resume|cancel
 
 Run:  python scripts/klipper_simulator.py --port 7125 --light output_pin:chamber_light \
           --objects cube,sphere
       --light none | output_pin:NAME | neopixel:NAME | led:NAME   (default output_pin:chamber_light)
       --objects a,b,c   labelled objects for [exclude_object]; omit for a printer without it
+      --print-seconds N duration of a simulated print (default 120); progress, layers and heating follow real time
+      --layers N        layers per print (default 50)
       --rgb-only        LED light without white channel (refuses WHITE=)
       --api-key KEY     require X-Api-Key
 """
@@ -21,6 +24,7 @@ Run:  python scripts/klipper_simulator.py --port 7125 --light output_pin:chamber
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -51,6 +55,11 @@ class SimState:
     scripts: list[str] = field(default_factory=list)  # every G-code script received, for tests
     started: list[str] = field(default_factory=list)
     homed: str = ""
+    print_seconds: float = 0.0  # time spent printing (paused time does not count)
+    total_seconds: float = 120.0  # a print takes this long in the simulator
+    total_layers: int = 50
+    last_tick: float = field(default_factory=time.monotonic)
+    offline: bool = False  # every request fails with 503 (connection loss)
     rgb_only: bool = False  # LED strip without white channel: color_data has 3 values, WHITE= is refused
     z: float = 10.0
 
@@ -72,9 +81,33 @@ def _objects_list(sim: SimState) -> list[str]:
     return objs
 
 
+def _tick(sim: SimState) -> None:
+    """Advance time: print progress while printing, heaters toward their targets."""
+    now = time.monotonic()
+    dt, sim.last_tick = now - sim.last_tick, now
+    if sim.state == "printing":
+        sim.print_seconds += dt
+        sim.progress = min(1.0, sim.print_seconds / sim.total_seconds)
+        if sim.progress >= 1.0:
+            sim.state = "complete"
+    for attr, target in (("nozzle", sim.nozzle_target), ("bed", sim.bed_target)):
+        current = getattr(sim, attr)
+        rate = 5.0 * dt if target > current else 1.0 * dt  # heats faster than it cools
+        goal = target if target > 0 else 25.0
+        setattr(sim, attr, min(goal, current + rate) if goal > current else max(goal, current - rate))
+
+
 def _status(sim: SimState) -> dict:
+    _tick(sim)
+    has_job = sim.state in ("printing", "paused", "complete")
+    layer = max(1, min(sim.total_layers, math.ceil(sim.progress * sim.total_layers))) if has_job else 0
     status = {
-        "print_stats": {"state": sim.state, "filename": sim.filename, "print_duration": 60.0, "info": {}},
+        "print_stats": {
+            "state": sim.state,
+            "filename": sim.filename,
+            "print_duration": sim.print_seconds,
+            "info": {"total_layer": sim.total_layers if has_job else None, "current_layer": layer if has_job else None},
+        },
         "display_status": {"progress": sim.progress},
         "virtual_sdcard": {"progress": sim.progress},
         "extruder": {"temperature": sim.nozzle, "target": sim.nozzle_target},
@@ -155,6 +188,10 @@ def create_app(sim: SimState, api_key: str | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def auth(request: Request, call_next):
+        if sim.offline and not request.url.path.startswith("/sim/"):
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse({"error": {"code": 503, "message": "Service Unavailable"}}, status_code=503)
         if api_key and request.headers.get("x-api-key") != api_key:
             from fastapi.responses import JSONResponse
 
@@ -190,6 +227,7 @@ def create_app(sim: SimState, api_key: str | None = None) -> FastAPI:
 
     def _begin(name: str) -> None:
         sim.state, sim.filename, sim.progress, sim.excluded = "printing", name, 0.0, []
+        sim.print_seconds, sim.last_tick = 0.0, time.monotonic()
         sim.started.append(name)
 
     @app.post("/server/files/upload", status_code=201)
@@ -216,6 +254,7 @@ def create_app(sim: SimState, api_key: str | None = None) -> FastAPI:
 
         def _make(new_state=new_state):
             async def handler():
+                _tick(sim)  # bring progress up to date before the state changes
                 sim.state = new_state
                 return {"result": "ok"}
 
@@ -226,6 +265,27 @@ def create_app(sim: SimState, api_key: str | None = None) -> FastAPI:
     @app.post("/sim/finish")  # test helper: end the running print
     async def finish():
         sim.state, sim.progress = "complete", 1.0
+        return {"ok": True}
+
+    @app.post("/sim/restart")  # Klipper restart: a finished or cancelled print is forgotten ("standby")
+    async def restart():
+        sim.state, sim.filename, sim.progress, sim.print_seconds = "standby", "", 0.0, 0.0
+        sim.homed = ""
+        return {"ok": True}
+
+    @app.post("/sim/error")  # Klipper shut down with an error
+    async def error():
+        sim.state = "error"
+        return {"ok": True}
+
+    @app.post("/sim/offline")  # /sim/offline?on=true|false: every other request answers 503
+    async def offline(on: bool = True):
+        sim.offline = on
+        return {"ok": True}
+
+    @app.post("/sim/start-local")  # a print started at the printer itself (touchscreen, Mainsail)
+    async def start_local(name: str = "local.gcode"):
+        _begin(name)
         return {"ok": True}
 
     return app
@@ -247,9 +307,12 @@ def main() -> None:
     parser.add_argument("--light", default="output_pin:chamber_light")
     parser.add_argument("--rgb-only", action="store_true", help="LED light without white channel")
     parser.add_argument("--objects", default="", help="comma separated names; empty = no [exclude_object]")
+    parser.add_argument("--print-seconds", type=float, default=120.0, help="duration of a simulated print")
+    parser.add_argument("--layers", type=int, default=50)
     parser.add_argument("--api-key", default=None)
     args = parser.parse_args()
-    sim = SimState(light=_parse_light(args.light), object_names=[o for o in re.split(r"\s*,\s*", args.objects) if o], rgb_only=args.rgb_only)
+    sim = SimState(light=_parse_light(args.light), object_names=[o for o in re.split(r"\s*,\s*", args.objects) if o], rgb_only=args.rgb_only,
+                   total_seconds=args.print_seconds, total_layers=args.layers)
     uvicorn.run(create_app(sim, args.api_key), host=args.host, port=args.port, log_level="info")
 
 

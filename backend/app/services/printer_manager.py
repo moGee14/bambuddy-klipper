@@ -536,6 +536,22 @@ class PrinterManager:
         if self._loop and self._loop.is_running():
             self._schedule_async(self._broadcast_status_change(printer_id))
 
+    def is_klipper(self, printer_id: int) -> bool:
+        """True when the printer is connected through Moonraker rather than Bambu MQTT."""
+        return isinstance(self._clients.get(printer_id), MoonrakerClient)
+
+    def _klipper_plate_occupied(self, printer_id: int, reason: str) -> None:
+        """A Klipper printer shows a sign of a job: hold the queue until someone confirms the plate.
+
+        Called from the client's polling thread on every poll while printing, so it returns
+        at once when the flag is already up. The flag is persisted and lowered only by an
+        explicit confirmation (``POST /printers/{id}/clear-plate`` or the Klipper jobs route).
+        """
+        if printer_id in self._awaiting_plate_clear:
+            return
+        logger.warning("Printer %s: %s, build plate may be occupied; holding the queue until it is confirmed clear", printer_id, reason)
+        self.set_awaiting_plate_clear(printer_id, True)
+
     def is_awaiting_plate_clear(self, printer_id: int) -> bool:
         """Return True when the printer finished/failed a print and is waiting for the
         user to acknowledge the plate is cleared before the queue may dispatch the next job.
@@ -568,6 +584,8 @@ class PrinterManager:
         # dirty. Persistence and the WebSocket broadcast stay unconditional: they
         # are idempotent and predate this (#961/#1128).
         changed = awaiting != (printer_id in self._awaiting_plate_clear)
+        if changed and not awaiting:
+            logger.info("Printer %s: build plate confirmed clear, the queue may start the next job", printer_id)
         if awaiting:
             self._awaiting_plate_clear.add(printer_id)
         else:
@@ -1010,6 +1028,9 @@ class PrinterManager:
             if self._on_print_complete:
                 self._schedule_async(self._on_print_complete(printer_id, data))
 
+        def on_plate_occupied(reason: str):
+            self._klipper_plate_occupied(printer_id, reason)
+
         client = MoonrakerClient(
             host=printer.ip_address,
             port=printer.backend_port or 7125,
@@ -1018,6 +1039,7 @@ class PrinterManager:
             on_state_change=on_state_change,
             on_print_start=on_print_start,
             on_print_complete=on_print_complete,
+            on_plate_occupied=on_plate_occupied,
         )
         client.connect()
         self._clients[printer_id] = client

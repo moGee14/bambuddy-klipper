@@ -38,5 +38,16 @@ Checked against `scripts/klipper_simulator.py`, not against real printers.
 - [ ] Jogging: Klipper's refusals ("Must home axis first", "Extrude below minimum temp") reach the card as text in the error toast (HTTP 400); check the wording on the real printers.
 - [ ] Bambu-only controls (AMS, drying, air duct, plate detection, MQTT debug, diagnostics, firmware check) are not shown on Klipper cards.
 
+## Build-plate gate (queue mode)
+Checked against the simulator only (`backend/tests/integration/test_klipper_plate_gate.py`).
+- [ ] The gate is Bambuddy's persistent "awaiting plate clear" flag, not Klipper's state. Every sign of a job raises it: `printing`/`paused` (every poll), `complete`/`cancelled`/`error` (when entered or first seen). Only "Build plate cleared" (or `POST /printers/{id}/clear-plate`) lowers it; the queue starts one job per confirmation and raises it again.
+- [ ] On the real printer: finish a print, restart Klipper (`FIRMWARE_RESTART`), queue a job: it must wait; confirm: it starts.
+- [ ] Same after a cancel from the touchscreen (Klipper reports `cancelled`), after an error shutdown and after a print started at the printer itself.
+- [ ] Known limits: a print that ended while Bambuddy was not running and was never seen printing leaves the flag down if Klipper was restarted meanwhile. A fresh printer with a part already on the plate cannot be detected. Forward mode cannot be gated (the slicer talks to the printer directly); the flag is raised once the print is seen.
+- [ ] After a Bambuddy restart with the printer still showing `complete`, the flag is raised again on purpose (one more click).
+
+## Print end
+- [ ] A finished Klipper print logs no Bambu FTP errors (no 3MF download, no SD cleanup, no finish photo unless an external camera is set). Archives of Klipper prints have no 3MF/thumbnail yet.
+
 ## Not covered
 - Creality CFS and Anycubic ACE (no device available); QIDI Box control (load/unload) from Bambuddy.
