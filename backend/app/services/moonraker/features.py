@@ -58,13 +58,28 @@ def detect_features(objects: list[str], light_override: str | None = None) -> Kl
     )
 
 
-def light_gcode(obj: str, on: bool) -> str:
-    """G-code that switches the light object on or off."""
+def light_gcode(obj: str, on: bool, white: bool = True) -> str:
+    """G-code that switches the light object on or off.
+
+    LEDs get every colour channel set, so "on" is white light also on strips without a white
+    chip (red + green + blue). ``white=False`` leaves ``WHITE`` out for RGB-only strips.
+    """
     kind, _, name = obj.partition(" ")
     if kind in _PIN_TYPES:
         return f"SET_PIN PIN={name} VALUE={1 if on else 0}"
     level = 1 if on else 0
-    return f"SET_LED LED={name} RED={level} GREEN={level} BLUE={level} WHITE={level} TRANSMIT=1"
+    channels = f"RED={level} GREEN={level} BLUE={level}" + (f" WHITE={level}" if white else "")
+    return f"SET_LED LED={name} {channels} TRANSMIT=1"
+
+
+def light_channels(obj: str, status: dict) -> int | None:
+    """Colour channels per LED (3 = RGB, 4 = RGBW) from ``color_data``; None if not reported."""
+    colors = (status.get(obj) or {}).get("color_data")
+    if isinstance(colors, list):
+        for px in colors:
+            if isinstance(px, list) and px:
+                return len(px)
+    return None
 
 
 def read_light_state(obj: str, status: dict) -> bool | None:

@@ -30,12 +30,12 @@ each line (OrcaSlicer `main`, QIDI's published config). Tick each item on the re
 ## Printer card controls (SV08 Max, Plus5)
 Checked against `scripts/klipper_simulator.py`, not against real printers.
 - [ ] Light: `GET /printer/objects/list` on the printer shows which light object exists (`output_pin ...`, `led ...`, `neopixel ...`). Auto-detection picks a single match by type and name (light / lamp / led / illum / chamber); with several candidates the card shows a grey light button that opens the edit dialog, where the object name is set (field "Light object").
-- [ ] Light on/off really switches the lamp. For `led`/`neopixel` Bambuddy sends `SET_LED ... WHITE=1`; RGB-only strips may need other channels (report, then adapt `light_gcode` in `moonraker/features.py`). For `output_pin` it sends `SET_PIN PIN=... VALUE=...`; PWM lights with a `scale` other than 1 or lights behind a macro may need a different value.
+- [ ] Light on/off really switches the lamp. `led`/`neopixel`: Bambuddy sets RED, GREEN, BLUE and (only if `color_data` shows 4 channels) WHITE, so RGB-only strips light white too; if the channels are unknown it tries with WHITE and repeats without it when Klipper refuses. `output_pin`: `SET_PIN`; PWM lights with a `scale` other than 1 or lights behind a macro may need another value.
 - [ ] Skip objects needs `[exclude_object]` in printer.cfg and "Label objects" enabled in Orca's print settings; without labels Bambuddy sees no objects and the button stays disabled. `EXCLUDE_OBJECT NAME=...` works on the printer and the skipped object drops out.
 - [ ] Speed: M220 percent is applied (`gcode_move.speed_factor`), card shows the current percent; 50-200 % presets.
 - [ ] Fan: part-cooling fan only (`[fan]`, M106/M107). Extra fans (`fan_generic`, `heater_fan`, chamber fans) are not offered.
 - [ ] Nozzle and bed targets (M104 / M140) work from the card. No chamber temperature or control for Klipper.
-- [ ] Jogging: Klipper refuses Z moves and extrusion when not homed or cold ("Must home axis first", "Extrude below minimum temp"); Bambuddy currently returns these as a generic error toast.
+- [ ] Jogging: Klipper's refusals ("Must home axis first", "Extrude below minimum temp") reach the card as text in the error toast (HTTP 400); check the wording on the real printers.
 - [ ] Bambu-only controls (AMS, drying, air duct, plate detection, MQTT debug, diagnostics, firmware check) are not shown on Klipper cards.
 
 ## Not covered

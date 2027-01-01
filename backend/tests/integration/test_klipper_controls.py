@@ -153,7 +153,9 @@ async def test_temperatures_and_fan(async_client, connect):
 
 async def test_home_then_jog(async_client, connect):
     printer, sim = await connect(light=None)
-    assert (await async_client.post(_url(printer, "bed-jog?distance=5"))).status_code == 500  # not homed: Klipper refuses
+    refused = await async_client.post(_url(printer, "bed-jog?distance=5"))  # not homed: Klipper refuses
+    assert refused.status_code == 400
+    assert "Must home axis first" in refused.json()["detail"]  # Klipper's own words reach the user
     assert (await async_client.post(_url(printer, "home-axes?axes=all"))).status_code == 200
     assert sim.homed == "xyz"
     assert (await async_client.post(_url(printer, "bed-jog?distance=5"))).status_code == 200
@@ -184,3 +186,22 @@ async def test_printer_without_exclude_object_lists_nothing(async_client, connec
     listed = (await async_client.get(_url(printer, "print/objects"))).json()
     assert listed["objects"] == []
     assert (await _status(async_client, printer))["features"]["exclude_object"] is False
+
+
+@pytest.mark.parametrize("rgb_only", [True, False])
+async def test_led_light_without_white_channel_still_lights(async_client, connect, rgb_only):
+    """RGB-only strips refuse WHITE=; "on" must still light them, with or without known channels."""
+    printer, sim = await connect(light="neopixel case_lamp", light_object="neopixel case_lamp", rgb_only=rgb_only)
+    assert (await async_client.post(_url(printer, "chamber-light?on=true"))).status_code == 200
+    assert sim.light_on is True
+    assert "WHITE" not in sim.scripts[-1] or not rgb_only
+    assert (await async_client.post(_url(printer, "chamber-light?on=false"))).status_code == 200
+    assert sim.light_on is False
+
+
+async def test_led_light_retries_without_white_when_channels_unknown(async_client, connect):
+    printer, sim = await connect(light="neopixel case_lamp", light_object="neopixel case_lamp", rgb_only=True)
+    printer_manager.get_client(printer.id)._light_white = None  # as before the first colour data arrived
+    assert (await async_client.post(_url(printer, "chamber-light?on=true"))).status_code == 200
+    assert sim.light_on is True
+    assert "WHITE" in sim.scripts[-2] and "WHITE" not in sim.scripts[-1]  # refused, then RGB only

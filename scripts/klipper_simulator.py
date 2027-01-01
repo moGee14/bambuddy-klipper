@@ -14,6 +14,7 @@ Run:  python scripts/klipper_simulator.py --port 7125 --light output_pin:chamber
           --objects cube,sphere
       --light none | output_pin:NAME | neopixel:NAME | led:NAME   (default output_pin:chamber_light)
       --objects a,b,c   labelled objects for [exclude_object]; omit for a printer without it
+      --rgb-only        LED light without white channel (refuses WHITE=)
       --api-key KEY     require X-Api-Key
 """
 
@@ -26,6 +27,7 @@ from dataclasses import dataclass, field
 from urllib.parse import unquote
 
 import uvicorn
+from fastapi.responses import JSONResponse
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 
 
@@ -49,6 +51,7 @@ class SimState:
     scripts: list[str] = field(default_factory=list)  # every G-code script received, for tests
     started: list[str] = field(default_factory=list)
     homed: str = ""
+    rgb_only: bool = False  # LED strip without white channel: color_data has 3 values, WHITE= is refused
     z: float = 10.0
 
     @property
@@ -91,9 +94,13 @@ def _status(sim: SimState) -> dict:
         status[name] = (
             {"value": 1.0 if is_on else 0.0}
             if name.split(" ", 1)[0] == "output_pin"
-            else {"color_data": [[1.0, 1.0, 1.0, 1.0] if is_on else [0.0, 0.0, 0.0, 0.0]]}
+            else {"color_data": [[float(is_on)] * (3 if sim.rgb_only else 4)]}
         )
     return status
+
+
+class KlipperError(Exception):
+    """A G-code command Klipper refuses; answered the way Moonraker does ({"error": {...}})."""
 
 
 def _run_script(sim: SimState, script: str) -> None:
@@ -119,25 +126,31 @@ def _run_script(sim: SimState, script: str) -> None:
             sim.on[obj] = float(args.get("VALUE", 0)) > 0
         elif word == "SET_LED" and any(o.split(" ", 1)[1] == args.get("LED") for o in sim.lights):
             obj = next(o for o in sim.lights if o.split(" ", 1)[1] == args.get("LED"))
+            if sim.rgb_only and "WHITE" in args:
+                raise KlipperError("Unknown parameter 'WHITE' for an RGB LED")
             sim.on[obj] = any(float(args.get(c, 0)) > 0 for c in ("RED", "GREEN", "BLUE", "WHITE"))
         elif word == "EXCLUDE_OBJECT":
             if not sim.object_names:
-                raise HTTPException(400, "Unknown command: EXCLUDE_OBJECT")
+                raise KlipperError("Unknown command: EXCLUDE_OBJECT")
             name = args.get("NAME", "").strip('"')
             if name not in sim.object_names:
-                raise HTTPException(400, f"Unknown object {name}")
+                raise KlipperError(f"Unknown object {name}")
             if name not in sim.excluded:
                 sim.excluded.append(name)
         elif word == "G28":
             sim.homed = "xyz"
         elif word == "G1" and "Z" in params and sim.homed != "xyz":
-            raise HTTPException(400, "Must home axis first")
+            raise KlipperError("Must home axis first: 0.000 0.000 0.000 [0.000]")
         elif word == "G1" and "Z" in params:
             sim.z += float(params["Z"])
 
 
 def create_app(sim: SimState, api_key: str | None = None) -> FastAPI:
     app = FastAPI()
+
+    @app.exception_handler(KlipperError)
+    async def _klipper_error(_request: Request, exc: KlipperError):
+        return JSONResponse(status_code=400, content={"error": {"code": 400, "message": f"Error: {exc}"}})
     app.state.sim = sim
 
     @app.middleware("http")
@@ -232,10 +245,11 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0")  # noqa: S104
     parser.add_argument("--port", type=int, default=7125)
     parser.add_argument("--light", default="output_pin:chamber_light")
+    parser.add_argument("--rgb-only", action="store_true", help="LED light without white channel")
     parser.add_argument("--objects", default="", help="comma separated names; empty = no [exclude_object]")
     parser.add_argument("--api-key", default=None)
     args = parser.parse_args()
-    sim = SimState(light=_parse_light(args.light), object_names=[o for o in re.split(r"\s*,\s*", args.objects) if o])
+    sim = SimState(light=_parse_light(args.light), object_names=[o for o in re.split(r"\s*,\s*", args.objects) if o], rgb_only=args.rgb_only)
     uvicorn.run(create_app(sim, args.api_key), host=args.host, port=args.port, log_level="info")
 
 

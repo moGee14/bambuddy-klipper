@@ -194,6 +194,17 @@ def _serialize_printer(printer: Printer, *, include_secret: bool):
     return PrinterResponse.model_validate(printer)
 
 
+
+def _control_failed(client, default: str) -> HTTPException:
+    """Error for a control command the printer did not take.
+
+    Klipper printers report why (e.g. "Must home axis first"); that text goes to the user
+    as a 400. Bambu clients carry no such message and keep the generic 500.
+    """
+    reason = client.__dict__.get("last_error")
+    return HTTPException(400, f"{default}: {reason}") if reason else HTTPException(500, default)
+
+
 @router.get("/")
 async def list_printers(
     user: User | None = RequirePermissionIfAuthEnabled(Permission.PRINTERS_READ),
@@ -4126,14 +4137,14 @@ async def set_print_speed(
         if percent is None:
             raise HTTPException(400, "Klipper printers take a speed percentage (percent=10..300)")
         if not client.set_print_speed_percent(percent):
-            raise HTTPException(500, "Failed to set print speed")
+            raise _control_failed(client, "Failed to set print speed")
         return {"success": True, "message": f"Print speed set to {percent}%"}
     if mode is None or percent is not None:
         raise HTTPException(400, "Bambu printers take a speed mode (mode=1..4)")
 
     success = client.set_print_speed(mode)
     if not success:
-        raise HTTPException(500, "Failed to set print speed")
+        raise _control_failed(client, "Failed to set print speed")
 
     speed_names = {1: "Silent", 2: "Standard", 3: "Sport", 4: "Ludicrous"}
     return {"success": True, "message": f"Print speed set to {speed_names.get(mode, 'Unknown')}"}
@@ -4159,7 +4170,7 @@ async def set_nozzle_temperature(
 
     success = client.set_nozzle_temperature(target, nozzle)
     if not success:
-        raise HTTPException(500, "Failed to set nozzle temperature")
+        raise _control_failed(client, "Failed to set nozzle temperature")
 
     return {"success": True, "message": f"Nozzle temperature set to {target}°C"}
 
@@ -4183,7 +4194,7 @@ async def set_bed_temperature(
 
     success = client.set_bed_temperature(target)
     if not success:
-        raise HTTPException(500, "Failed to set bed temperature")
+        raise _control_failed(client, "Failed to set bed temperature")
 
     return {"success": True, "message": f"Bed temperature set to {target}°C"}
 
@@ -4313,7 +4324,7 @@ async def set_fan_speed(
     pwm_speed = round(speed * 255 / 100)
     success = client.set_fan_speed(fan_id, pwm_speed)
     if not success:
-        raise HTTPException(500, "Failed to set fan speed")
+        raise _control_failed(client, "Failed to set fan speed")
 
     # The enclosure fan is called "Exhaust" on P2S/X2D and "Chamber" elsewhere;
     # match whatever the printer card badge shows so the toast agrees with the
@@ -4400,7 +4411,7 @@ async def set_chamber_light(
 
     success = client.set_chamber_light(on)
     if not success:
-        raise HTTPException(500, "Failed to control chamber light")
+        raise _control_failed(client, "Failed to control chamber light")
     # The light is the user's now; the camera must not switch it off (#1655).
     camera_light_service.hand_back(printer_id)
 
@@ -4490,7 +4501,7 @@ async def bed_jog(
     lines = ["G91", f"G1 Z{distance:.2f} F600", "G90"]
 
     if not client.send_gcode("\n".join(lines)):
-        raise HTTPException(500, "Failed to send bed-jog command")
+        raise _control_failed(client, "Failed to send bed-jog command")
 
     return {"success": True, "message": f"Bed jog {distance:+.1f} mm sent"}
 
@@ -4526,7 +4537,7 @@ async def xy_jog(
     # firmware does not enforce soft endstops on MQTT G-code, so this move is
     # unguarded; M211 S0 only widened that to the touchscreen as well.
     if not client.send_gcode("\n".join(["G91", f"G1 {' '.join(axes)} F6000", "G90"])):
-        raise HTTPException(500, "Failed to send XY jog command")
+        raise _control_failed(client, "Failed to send XY jog command")
 
     return {"success": True, "message": f"XY jog X{x:+.1f} Y{y:+.1f} mm sent"}
 
@@ -4559,7 +4570,7 @@ async def extruder_jog(
         raise HTTPException(400, "Printer not connected")
 
     if not client.send_gcode("\n".join(["M83", f"G1 E{distance:.2f} F300", "M82"])):
-        raise HTTPException(500, "Failed to send extruder jog command")
+        raise _control_failed(client, "Failed to send extruder jog command")
 
     return {"success": True, "message": f"Extruder jog {distance:+.1f} mm sent"}
 
@@ -4603,7 +4614,7 @@ async def home_axes(
         raise HTTPException(400, "Printer not connected")
 
     if not client.send_gcode("G28"):
-        raise HTTPException(500, "Failed to send home command")
+        raise _control_failed(client, "Failed to send home command")
 
     return {"success": True, "message": "Full auto-home sequence sent"}
 
@@ -4819,7 +4830,7 @@ async def skip_objects(
 
     success = client.skip_objects(object_ids)
     if not success:
-        raise HTTPException(500, "Failed to skip objects")
+        raise _control_failed(client, "Failed to skip objects")
 
     # Get names of skipped objects for response (handle both old and new format)
     skipped_names = []

@@ -58,6 +58,19 @@ class UnsupportedOperation(AttributeError, NotImplementedError):
     """
 
 
+def _error_text(resp: httpx.Response) -> str:
+    """Klipper's message from a Moonraker error body ({"error": {"message": ...}}), else the raw body."""
+    try:
+        err = resp.json().get("error")
+        message = err.get("message") if isinstance(err, dict) else err
+        if message:
+            # Moonraker wraps Klipper errors as "Error: Must home axis first: 0.000"; drop the prefix.
+            return str(message).removeprefix("Error: ").strip()
+    except (ValueError, AttributeError):
+        pass
+    return f"HTTP {resp.status_code}: {resp.text[:200]}"
+
+
 class MoonrakerClient:
     # Plain G-code upload/start; filament systems are vendor add-ons still to be mapped.
     capabilities = BackendCapabilities(camera=False, filament_units=True, project_files=False)
@@ -78,6 +91,10 @@ class MoonrakerClient:
     ):
         self.base_url = f"http://{host}:{port}"
         self._light_override = light_object or None
+        # Message of the last failed Moonraker call (Klipper's own wording, e.g. "Must home axis first")
+        self.last_error: str | None = None
+        # Whether the light object has a white channel (RGBW); None until its colour data was seen
+        self._light_white: bool | None = None
         self._features: kfeatures.KlipperFeatures | None = None  # detected on first successful poll
         self._names_by_id: dict[int, str] = {}  # skip-object ids -> Klipper object names
         self.poll_interval = poll_interval
@@ -196,6 +213,9 @@ class MoonrakerClient:
             state = kfeatures.read_light_state(feats.light, status)
             if state is not None:
                 st.chamber_light = state
+            channels = kfeatures.light_channels(feats.light, status)
+            if channels is not None:
+                self._light_white = channels >= 4
 
         # Objects the slicer labelled for [exclude_object]: map to Bambuddy's skip-object model.
         if feats and feats.exclude_object:
@@ -305,7 +325,13 @@ class MoonrakerClient:
     def set_chamber_light(self, on: bool) -> bool:
         feats = self._features
         self._require(bool(feats and feats.light), "A light")
-        return self.send_gcode(kfeatures.light_gcode(feats.light, on))
+        # Channels are known from the LED's colour data. Unknown: try with white first and,
+        # should Klipper refuse it, again with RGB only.
+        if self._light_white is not None:
+            return self.send_gcode(kfeatures.light_gcode(feats.light, on, white=self._light_white))
+        if self.send_gcode(kfeatures.light_gcode(feats.light, on, white=True)):
+            return True
+        return self.send_gcode(kfeatures.light_gcode(feats.light, on, white=False))
 
     def set_print_speed_percent(self, percent: int) -> bool:
         """Speed factor in percent (``M220``); 100 = as sliced."""
@@ -402,13 +428,15 @@ class MoonrakerClient:
     def _post(self, url: str, json: dict | None = None) -> bool:
         try:
             self._check(self._http.post(url, json=json))
+            self.last_error = None
             return True
         except (MoonrakerError, httpx.HTTPError) as exc:
             logger.warning("Moonraker %s%s failed: %s", self.base_url, url, exc)
+            self.last_error = str(exc)
             return False
 
     @staticmethod
     def _check(resp: httpx.Response) -> dict:
         if resp.status_code >= 400:
-            raise MoonrakerError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            raise MoonrakerError(_error_text(resp))
         return resp.json()
