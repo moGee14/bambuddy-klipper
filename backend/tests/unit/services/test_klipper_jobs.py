@@ -312,7 +312,7 @@ async def test_upload_carries_print_data_from_gcode_header(env):
     (item,) = await _jobs(factory)
     meta = (await _library(factory, item)).file_metadata
     assert item.print_time_seconds == 3723
-    assert meta["filament_used_grams"] == 12.5 and meta["filament_type"] == "PLA" and meta["print_name"] == "cube"
+    assert meta["filament_used_grams"] == 12.5 and meta["filament_type"] == "PLA" and "print_name" not in meta
 
 
 @pytest.mark.asyncio
@@ -367,3 +367,21 @@ async def test_bambu_scheduler_selection_never_returns_klipper_items(env):
             .all()
         )
     assert sorted(i.position for i in picked) == [5, 6]  # model-targeted items (no printer yet) still pass
+
+
+@pytest.mark.asyncio
+async def test_job_name_survives_the_startup_migration(env):
+    """The name in the queue must not change when the app restarts and its migrations run."""
+    from backend.app.api.routes.print_queue import _library_display_name
+    from backend.app.core.database import _migrate_drop_library_print_name  # noqa: PLC2701
+
+    factory, pid = env
+    app = create_gateway_app(QueueingHandler(pid, _Client(), factory, auto_dispatch=False))
+    _upload(app, "d1.gcode")
+    (item,) = await _jobs(factory)
+    before = _library_display_name(await _library(factory, item))
+    async with factory() as db:
+        conn = await db.connection()
+        await _migrate_drop_library_print_name(conn)
+        await db.commit()
+    assert _library_display_name(await _library(factory, item)) == before == "d1.gcode"

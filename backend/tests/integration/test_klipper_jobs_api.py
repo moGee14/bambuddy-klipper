@@ -51,7 +51,7 @@ async def _exercise(client: AsyncClient, factory, headers):
 
     listed = await client.get(f"/api/v1/queue/?printer_id={pid}", headers=headers)
     assert listed.status_code == 200, listed.text
-    assert {j["library_file_name"] for j in listed.json()} == {"wuerfel", "doomed"}
+    assert {j["library_file_name"] for j in listed.json()} == {"wuerfel.gcode", "doomed.gcode"}
 
     released = await client.post(f"/api/v1/queue/{held.id}/start", headers=headers)
     assert released.status_code == 200, released.text

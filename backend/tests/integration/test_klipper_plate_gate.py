@@ -318,7 +318,7 @@ async def test_queue_list_gives_the_reason_each_job_waits(rig, async_client):
     async def reasons():
         body = (await async_client.get("/api/v1/queue/")).json()
         return {
-            f"{j['library_file_name']}.gcode": (j["status"], j["waiting_reason"], j["manual_start"])
+            j["library_file_name"]: (j["status"], j["waiting_reason"], j["manual_start"])
             for j in body
             if j["status"] == "pending"
         }

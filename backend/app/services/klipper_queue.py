@@ -154,8 +154,9 @@ async def add_upload_to_queue(
 
     is_gcode = not filename.lower().endswith(".3mf")
     meta = parse_gcode_metadata(stored) if is_gcode else {}
-    stem = filename[: -len(suffix)] if filename.endswith(suffix) else Path(filename).stem
-    meta["print_name"] = stem
+    # No ``print_name``: the startup migration strips it from every library file, so the queue would
+    # show the name without the extension before a restart and with it afterwards. The file name
+    # (as for every other library file) is the one stable label.
     thumbnail = None
     if is_gcode and (png := extract_gcode_thumbnail(stored)):
         thumb = get_library_thumbnails_dir() / f"{uuid.uuid4().hex}.png"
