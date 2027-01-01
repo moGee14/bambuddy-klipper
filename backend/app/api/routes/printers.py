@@ -177,6 +177,16 @@ async def _caller_can_view_printer_secrets(user: User | None, db: AsyncSession) 
     return user.has_permission(Permission.PRINTERS_UPDATE.value)
 
 
+async def _sync_klipper_gateways() -> None:
+    """Start/stop the Moonraker endpoints to match the printers table; never fails the request."""
+    try:
+        from backend.app.services.moonraker_gateway.service import klipper_gateway_service
+
+        await klipper_gateway_service.sync()
+    except Exception as exc:
+        logger.warning("Klipper gateway sync failed: %s", exc)
+
+
 def _serialize_printer(printer: Printer, *, include_secret: bool):
     """Build the response shape that matches the caller's authority."""
     if include_secret:
@@ -224,11 +234,16 @@ async def create_printer(
     if result.scalar_one_or_none():
         raise HTTPException(400, "Printer with this serial number already exists")
 
-    test_result = await printer_manager.test_connection(
-        ip_address=printer_data.ip_address,
-        serial_number=printer_data.serial_number,
-        access_code=printer_data.access_code,
-    )
+    if printer_data.backend_type == "klipper":
+        test_result = await printer_manager.test_klipper_connection(
+            printer_data.ip_address, printer_data.backend_port, printer_data.access_code
+        )
+    else:
+        test_result = await printer_manager.test_connection(
+            ip_address=printer_data.ip_address,
+            serial_number=printer_data.serial_number,
+            access_code=printer_data.access_code,
+        )
     if not test_result.get("success"):
         # The frontend renders the user-facing message via i18n on `code`;
         # `message` is an English fallback for non-UI clients (curl / scripts).
@@ -263,6 +278,7 @@ async def create_printer(
     # Connect to the printer
     if printer.is_active:
         await printer_manager.connect_printer(printer)
+        await _sync_klipper_gateways()
 
     return printer
 
@@ -574,6 +590,10 @@ async def update_printer(
         elif "is_active" in update_data:
             wled_manager.handle_offline(printer_id)
 
+    # Gateway listener follows port / key / host / activity changes
+    if any(k in update_data for k in ["gateway_port", "gateway_api_key", "gateway_mode", "ip_address", "access_code", "is_active"]):
+        await _sync_klipper_gateways()
+
     return printer
 
 
@@ -738,6 +758,7 @@ async def delete_printer(
 
     await forget_printer(printer_id)
 
+    await _sync_klipper_gateways()
     return {"status": "deleted", "archives_deleted": delete_archives}
 
 

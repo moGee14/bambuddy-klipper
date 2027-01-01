@@ -1,0 +1,322 @@
+"""Moonraker (Klipper) client.
+
+Mirrors the subset of ``BambuMQTTClient``'s surface that ``PrinterManager``
+uses (``connect``/``disconnect``/``state``/start/stop/pause/resume), so a
+Klipper printer can later be registered next to Bambu printers.
+
+Transport is plain HTTP polling of ``/printer/objects/query``: one request
+per cycle, no WebSocket state to recover after a Wi-Fi drop on the printer
+AP. The poll loop runs in a daemon thread because ``PrinterManager`` treats
+clients as synchronous objects with callbacks.
+
+Moonraker API reference: https://moonraker.readthedocs.io/en/latest/web_api/
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from pathlib import Path
+
+import httpx
+
+from backend.app.services.bambu_mqtt import PrinterState
+from backend.app.services.moonraker import qidi
+from backend.app.services.printer_backend import BackendCapabilities, FilamentUnit
+
+logger = logging.getLogger(__name__)
+
+# Klipper ``print_stats.state`` -> Bambu ``gcode_state`` vocabulary, so the
+# rest of Bambuddy (queue, archive, notifications) needs no Klipper special case.
+_STATE_MAP = {
+    "standby": "IDLE",
+    "printing": "RUNNING",
+    "paused": "PAUSE",
+    "complete": "FINISH",
+    "error": "FAILED",
+    "cancelled": "IDLE",
+}
+
+# Objects requested per poll. Missing objects (e.g. no heated bed) are simply
+# absent from the reply; the parser tolerates that.
+_QUERY_OBJECTS = "print_stats&display_status&virtual_sdcard&extruder&heater_bed&toolhead"
+
+
+class MoonrakerError(RuntimeError):
+    """Moonraker rejected a request or could not be reached."""
+
+
+class UnsupportedOperation(AttributeError, NotImplementedError):
+    """A Bambu-only feature (AMS, chamber light, HMS, ...) was requested from a Klipper printer.
+
+    Also an ``AttributeError`` on purpose: ``getattr(client, "name", default)`` keeps working
+    for code that probes optional Bambu features, while the API layer maps the exception
+    to HTTP 501 instead of an unhandled 500.
+    """
+
+
+class MoonrakerClient:
+    # Plain G-code upload/start; filament systems are vendor add-ons still to be mapped.
+    capabilities = BackendCapabilities(camera=False, filament_units=True, project_files=False)
+
+    def __init__(
+        self,
+        host: str,
+        port: int = 7125,
+        api_key: str | None = None,
+        *,
+        poll_interval: float = 2.0,
+        timeout: float = 10.0,
+        on_state_change: Callable[[PrinterState], None] | None = None,
+        on_print_start: Callable[[dict], None] | None = None,
+        on_print_complete: Callable[[dict], None] | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ):
+        self.base_url = f"http://{host}:{port}"
+        self.poll_interval = poll_interval
+        self.state = PrinterState()
+        self._on_state_change = on_state_change
+        self._on_print_start = on_print_start
+        self._on_print_complete = on_print_complete
+        headers = {"X-Api-Key": api_key} if api_key else {}
+        # ``transport`` is injectable so tests run without a network.
+        self._http = httpx.Client(base_url=self.base_url, headers=headers, timeout=timeout, transport=transport)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------ lifecycle
+
+    def connect(self) -> None:
+        """Start the poll thread (idempotent)."""
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name=f"moonraker-{self.base_url}", daemon=True)
+        self._thread.start()
+
+    def disconnect(self, timeout: float = 0) -> None:
+        """Stop polling. ``timeout`` is accepted for parity with BambuMQTTClient and ignored."""
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=self.poll_interval + 1)
+            self._thread = None
+        self._http.close()
+        self.state.connected = False
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.poll_once()
+            except Exception as exc:  # one failed poll must not kill the loop
+                logger.debug("Moonraker poll %s failed: %s", self.base_url, exc)
+                self._set_offline()
+            self._stop.wait(self.poll_interval)
+
+    def _set_offline(self) -> None:
+        if self.state.connected:
+            self.state.connected = False
+            self._notify_state()
+
+    # ------------------------------------------------------------------ status
+
+    def poll_once(self) -> PrinterState:
+        """Query Moonraker once and update ``self.state``. Raises on transport errors."""
+        status = self._get(f"/printer/objects/query?{_QUERY_OBJECTS}")["result"]["status"]
+        previous = self.state.state
+        self._apply_status(status)
+        self.state.connected = True
+        self._notify_state()
+        self._fire_transitions(previous, self.state.state)
+        return self.state
+
+    def _apply_status(self, status: dict) -> None:
+        st = self.state
+        stats = status.get("print_stats", {})
+        st.state = _STATE_MAP.get(stats.get("state", ""), "unknown")
+        filename = stats.get("filename") or None
+        st.gcode_file = filename
+        st.current_print = filename
+        st.subtask_name = Path(filename).stem if filename else None
+
+        info = stats.get("info") or {}
+        st.layer_num = int(info.get("current_layer") or 0)
+        st.total_layers = int(info.get("total_layer") or 0)
+
+        # display_status.progress (M73-aware) wins; virtual_sdcard.progress is the file-position fallback.
+        progress = status.get("display_status", {}).get("progress")
+        if progress is None:
+            progress = status.get("virtual_sdcard", {}).get("progress", 0.0)
+        st.progress = round(float(progress or 0.0) * 100, 1)
+
+        # Remaining time: extrapolate from elapsed print time and progress.
+        duration = float(stats.get("print_duration") or 0.0)
+        frac = float(progress or 0.0)
+        st.remaining_time = int(duration * (1 - frac) / frac / 60) if st.state == "RUNNING" and frac > 0.01 else 0
+
+        temps: dict = {}
+        if "extruder" in status:
+            temps["nozzle"] = status["extruder"].get("temperature", 0.0)
+            temps["nozzle_target"] = status["extruder"].get("target", 0.0)
+        if "heater_bed" in status:
+            temps["bed"] = status["heater_bed"].get("temperature", 0.0)
+            temps["bed_target"] = status["heater_bed"].get("target", 0.0)
+        st.temperatures = temps
+        st.raw_data = status
+
+    def _fire_transitions(self, previous: str, current: str) -> None:
+        if previous == current:
+            return
+        payload = {"filename": self.state.gcode_file, "subtask_name": self.state.subtask_name}
+        if current == "RUNNING" and previous != "PAUSE" and self._on_print_start:
+            self._on_print_start(payload)
+        elif current in ("FINISH", "FAILED") and previous in ("RUNNING", "PAUSE") and self._on_print_complete:
+            self._on_print_complete({**payload, "status": "completed" if current == "FINISH" else "failed"})
+
+    def _notify_state(self) -> None:
+        if self._on_state_change:
+            self._on_state_change(self.state)
+
+    # ------------------------------------------------------------------ commands
+
+    def upload_file(
+        self, path: Path, remote_name: str | None = None, *, print_after: bool = False, directory: str | None = None
+    ) -> dict:
+        """Upload G-code into the ``gcodes`` root (optionally a sub-directory).
+        Returns Moonraker's reply (``item.path`` etc.)."""
+        form = {"root": "gcodes", "print": "true" if print_after else "false"}
+        if directory:
+            form["path"] = directory
+        with path.open("rb") as fh:
+            resp = self._http.post(
+                "/server/files/upload",
+                data=form,
+                files={"file": (remote_name or path.name, fh)},
+            )
+        return self._check(resp)
+
+    def start_print(self, filename: str, plate_id: int = 1, *, plateindex: str | None = None, **_bambu_options) -> bool:
+        """Start ``filename`` (a path inside the ``gcodes`` root).
+
+        ``plate_id`` and the Bambu-only keyword options (AMS mapping, calibration
+        flags, ...) are accepted so ``PrinterManager.start_print`` can call every
+        client alike; they have no Klipper meaning and are ignored.
+        """
+        body = {"filename": filename}
+        if plateindex:  # QIDI's Moonraker prints plate N of a 3MF
+            body["plateindex"] = plateindex
+        return self._post("/printer/print/start", body)
+
+    # --- Interface parity with BambuMQTTClient -------------------------------------------
+    # PrinterManager and the routes call these on every client. Klipper has no MQTT log,
+    # no AMS drying and no upload-silence problem, so they are harmless no-ops.
+
+    last_connect_error: str | None = None
+    last_connect_error_name: str | None = None
+    logging_enabled = False
+
+    def begin_upload(self) -> None:
+        pass
+
+    def end_upload(self) -> None:
+        pass
+
+    def mark_power_off(self) -> bool:
+        """Smart plug cut the power: show the printer offline at once; the next poll corrects it."""
+        was_connected = self.state.connected
+        self.state.connected = False
+        self.state.state = "unknown"
+        return was_connected
+
+    def request_status_update(self) -> bool:
+        try:
+            self.poll_once()
+            return True
+        except Exception:
+            return False
+
+    def enable_logging(self, enabled: bool = True) -> None:
+        pass
+
+    def get_logs(self) -> list:
+        return []
+
+    def clear_logs(self) -> None:
+        pass
+
+    def send_drying_command(self, *_args, **_kwargs) -> bool:
+        return False  # no filament dryer on a plain Klipper printer
+
+    def send_gcode(self, script: str) -> bool:
+        """Run G-code on the printer (jog, home, ...): Moonraker's ``/printer/gcode/script``."""
+        return self._post("/printer/gcode/script", {"script": script})
+
+    def __getattr__(self, name: str):
+        # Reached only for attributes the client does not define, i.e. Bambu-only features.
+        if name.startswith("__"):
+            raise AttributeError(name)
+        raise UnsupportedOperation(f"{name!r} is not supported for Klipper printers")
+
+    def check_staleness(self) -> bool:
+        """Interface parity with BambuMQTTClient: polling already flips ``connected``."""
+        return self.state.connected
+
+    def pause_print(self) -> bool:
+        return self._post("/printer/print/pause")
+
+    def resume_print(self) -> bool:
+        return self._post("/printer/print/resume")
+
+    def stop_print(self) -> bool:
+        return self._post("/printer/print/cancel")
+
+    def emergency_stop(self) -> bool:
+        return self._post("/printer/emergency_stop")
+
+    def filament_units(self) -> list[FilamentUnit]:
+        """Filament systems behind this printer, read from its Klipper objects.
+
+        Only QIDI Box is mapped so far (detected by the ``multi_color_controller``
+        object); generic Klipper has none. Creality CFS and Anycubic ACE plug in here.
+        """
+        if "multi_color_controller" not in self._objects():
+            return []
+        status = self._get(qidi.slot_query_path())["result"]["status"]
+        try:
+            text = self._http.get("/server/files/config/officiall_filas_list.cfg")
+            dicts = qidi.parse_filament_list(text.text if text.status_code == 200 else "")
+        except httpx.HTTPError:
+            dicts = qidi.QidiDictionaries()
+        return qidi.build_units(status, dicts)
+
+    def polar_cooler_enabled(self) -> bool | None:
+        """QIDI Polar Cooler setting (``enable_polar_cooler`` save variable); None if not a QIDI printer."""
+        if "save_variables" not in self._objects():
+            return None
+        status = self._get("/printer/objects/query?save_variables=variables")["result"]["status"]
+        return qidi.polar_cooler_enabled(status)
+
+    def _objects(self) -> list[str]:
+        return self._get("/printer/objects/list")["result"]["objects"]
+
+    def server_info(self) -> dict:
+        return self._get("/server/info")["result"]
+
+    # ------------------------------------------------------------------ http helpers
+
+    def _get(self, url: str) -> dict:
+        return self._check(self._http.get(url))
+
+    def _post(self, url: str, json: dict | None = None) -> bool:
+        try:
+            self._check(self._http.post(url, json=json))
+            return True
+        except (MoonrakerError, httpx.HTTPError) as exc:
+            logger.warning("Moonraker %s%s failed: %s", self.base_url, url, exc)
+            return False
+
+    @staticmethod
+    def _check(resp: httpx.Response) -> dict:
+        if resp.status_code >= 400:
+            raise MoonrakerError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        return resp.json()

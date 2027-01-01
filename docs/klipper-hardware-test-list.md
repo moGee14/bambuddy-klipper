@@ -1,0 +1,31 @@
+# Klipper support: assumptions that only real hardware can confirm
+
+Everything below was built against a simulated Moonraker and against the sources named in
+each line (OrcaSlicer `main`, QIDI's published config). Tick each item on the real device.
+
+## Any Klipper printer (Sovol SV08 Max, QIDI Plus5)
+- [ ] `GET /server/info` on the printer answers without an API key (Mario believes there is none); if not, the key goes into the printer's "API key" field.
+- [ ] Bambuddy shows the printer as connected and the state changes IDLE / RUNNING / PAUSE / FINISH with a real print.
+- [ ] Progress, layer numbers and remaining time plausible (remaining time is extrapolated from duration and progress; layer info needs `SET_PRINT_STATS_INFO` in the slicer's start G-code).
+- [ ] After a finished print Klipper stays in `complete`: the queue must wait for "plate cleared" and then start exactly one job.
+- [ ] Pause, resume, cancel via `/printer/print/*` work on the printer (macros `PAUSE`, `RESUME`, `CANCEL_PRINT` exist?).
+
+## Gateway, classic Orca "Klipper" host (SV08 Max)
+- [ ] Orca: printer with host type Klipper/Moonraker, host = Bambuddy address and the printer's `gateway_port`: "Test connection" succeeds.
+- [ ] Upload, Upload and Print in mode `forward`, `review` (job appears held, release starts it) and `queue`.
+- [ ] Orca does not call `/printer/print/start` after "Upload and Print" (answer has `print_queued=true`).
+- [ ] Files over ~100 MB upload fine through the gateway.
+
+## QIDI Plus5 (profile uses Orca's `printer_agent: qidi`)
+- [ ] Orca's QIDI agent connects through the gateway (websocket `/websocket`, `/server/info`, `/printer/objects/list|query`).
+- [ ] Upload with `path=` sub-directory: agent accepts the answer (`item.path == path/filename`).
+- [ ] Box mapping script (`SAVE_VARIABLE VARIABLE=enable_box|value_tN ...`) passes the gateway's filter and the printer uses the chosen slots.
+- [ ] The Orca agent's print start (`/printer/print/start` with `plateindex` for 3MF) works in `forward` mode; in `review`/`queue` the job is held/queued instead and started later with the same plate index.
+- [ ] Moonraker in QIDI firmware needs the file under the same name: QIDI "copies" the upload on print start (Orca comment for Max 4 / Q2) - check the Plus5.
+- [ ] Newer QIDI firmware changed the slot data format (hex colour list, string filament ids): compare `GET /printer/objects/query?save_variables=variables&multi_color_controller=box,extra` with `backend/app/services/moonraker/qidi.py`.
+- [ ] Bambuddy's `GET /klipper-jobs/printers/{id}/filament-units` shows the right material and colour for every Box slot and the external spool, and `polar_cooler_enabled` follows the touchscreen setting.
+- [ ] Polar Cooler: Orca's live status uses `notify_proc_stat_update` -> `printing.polar_cooler` (from Orca PR #18638); Bambuddy does not read or control it yet.
+- [ ] Gateway whitelist: anything the Orca agent needs that is refused with 403 (look at Bambuddy's log) must be added to `moonraker_gateway/passthrough.py` deliberately.
+
+## Not covered
+- Creality CFS and Anycubic ACE (no device available); QIDI Box control (load/unload) from Bambuddy.

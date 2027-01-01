@@ -111,6 +111,12 @@ class WLEDConnectionInfo(BaseModel):
 class PrinterBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     serial_number: str = Field(..., min_length=1, max_length=50)
+    # "bambu" = MQTT/FTPS, "klipper" = Moonraker HTTP API.
+    backend_type: Literal["bambu", "klipper"] = "bambu"
+    backend_port: int | None = Field(default=None, ge=1, le=65535)
+    # Klipper: port of the Moonraker-compatible endpoint Bambuddy offers to slicers.
+    gateway_port: int | None = Field(default=None, ge=1024, le=65535)
+    gateway_mode: Literal["forward", "review", "queue"] = "forward"
 
     @field_validator("serial_number")
     @classmethod
@@ -149,7 +155,9 @@ class PrinterCreate(PrinterBase):
     # access_code lives on the input shapes only — never on the default
     # PrinterResponse. Direct exposure on PRINTERS_READ would let a Viewer
     # connect to the printer's MQTT and bypass Bambuddy's RBAC.
-    access_code: str = Field(..., min_length=1, max_length=20)
+    # Bambu: LAN access code (required). Klipper: optional Moonraker API key.
+    access_code: str = Field("", max_length=64)
+    gateway_api_key: str | None = Field(default=None, max_length=64)
     # Input shape validates the URL; PrinterResponse serialises stored rows
     # with WLEDStoredConfig so one bad stored URL cannot break GET /printers.
     wled_config: WLEDConfig | None = None
@@ -157,6 +165,21 @@ class PrinterCreate(PrinterBase):
     # Input only, not on PrinterBase: SQLite never enforced the column width,
     # so a stored location may be longer, and the response must still read it.
     _location = field_validator("location")(normalize_location_name)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _klipper_serial_default(cls, data):
+        """Klipper printers have no serial: derive a stable unique one from host:port."""
+        if isinstance(data, dict) and data.get("backend_type") == "klipper" and not data.get("serial_number"):
+            host = str(data.get("ip_address", "")).strip()
+            data = {**data, "serial_number": f"KLIPPER-{host}:{data.get('backend_port') or 7125}"[:50]}
+        return data
+
+    @model_validator(mode="after")
+    def _bambu_requires_access_code(self):
+        if self.backend_type == "bambu" and not self.access_code:
+            raise ValueError("access_code is required for Bambu printers")
+        return self
 
 
 class PlateDetectionROI(BaseModel):
@@ -177,6 +200,10 @@ class PrinterUpdate(IgnoresNullForRequiredColumns):
         pattern=r"^(\d{1,3}(\.\d{1,3}){3}|[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)$",
     )
     access_code: str | None = None
+    # Klipper: Moonraker endpoint offered to slicers (null port = off)
+    gateway_port: int | None = Field(default=None, ge=1024, le=65535)
+    gateway_api_key: str | None = Field(default=None, max_length=64)
+    gateway_mode: Literal["forward", "review", "queue"] | None = None
     model: str | None = None
     location: str | None = None
     _location = field_validator("location")(normalize_location_name)

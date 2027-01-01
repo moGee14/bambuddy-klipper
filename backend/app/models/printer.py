@@ -15,7 +15,21 @@ class Printer(Base):
     name: Mapped[str] = mapped_column(String(100))
     serial_number: Mapped[str] = mapped_column(String(50), unique=True)
     ip_address: Mapped[str] = mapped_column(String(253))
-    access_code: Mapped[str] = mapped_column(String(20))
+    # For Klipper printers this holds the Moonraker API key (may be empty).
+    access_code: Mapped[str] = mapped_column(String(64), default="")
+    # Printer protocol: "bambu" (MQTT/FTPS) or "klipper" (Moonraker HTTP).
+    backend_type: Mapped[str] = mapped_column(String(20), default="bambu", server_default="bambu")
+    # TCP port of the printer's API; NULL = protocol default (Klipper: 7125).
+    backend_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Klipper only: port on which Bambuddy exposes a Moonraker-compatible endpoint
+    # for this printer (slicers use it as their print host); NULL = no gateway.
+    gateway_port: Mapped[int | None] = mapped_column(Integer, nullable=True, unique=True)
+    # Klipper only: API key slicers must send (X-Api-Key) to the gateway; empty = open.
+    gateway_api_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Klipper only: what the gateway does with an uploaded file:
+    # "forward" = straight to the printer, "review" = hold until someone releases it,
+    # "queue" = send automatically once the printer is idle.
+    gateway_mode: Mapped[str] = mapped_column(String(10), default="forward", server_default="forward")
     model: Mapped[str | None] = mapped_column(String(50))
     location: Mapped[str | None] = mapped_column(String(100))  # Group/location name
     nozzle_count: Mapped[int] = mapped_column(default=1)  # 1 or 2, auto-detected from MQTT

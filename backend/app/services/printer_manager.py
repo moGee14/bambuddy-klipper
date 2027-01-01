@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.models.printer import Printer
+from backend.app.services.moonraker import MoonrakerClient
 from backend.app.services.bambu_mqtt import (
     STAGE_NAMES,
     BambuMQTTClient,
@@ -894,6 +895,9 @@ class PrinterManager:
 
         printer_id = printer.id
 
+        if getattr(printer, "backend_type", "bambu") == "klipper":
+            return await self._connect_klipper(printer)
+
         def on_state_change(state: PrinterState):
             if self._on_status_change:
                 self._schedule_async(self._on_status_change(printer_id, state))
@@ -985,6 +989,55 @@ class PrinterManager:
         await asyncio.sleep(1)
         return client.state.connected
 
+    async def _connect_klipper(self, printer: Printer) -> bool:
+        """Connect a Klipper printer through Moonraker.
+
+        Only status, print start/stop and the print-start/-complete callbacks are
+        wired: Klipper has no AMS, HMS or K-profiles, so the Bambu-specific
+        callbacks do not apply.
+        """
+        printer_id = printer.id
+
+        def on_state_change(state: PrinterState):
+            if self._on_status_change:
+                self._schedule_async(self._on_status_change(printer_id, state))
+
+        def on_print_start(data: dict):
+            if self._on_print_start:
+                self._schedule_async(self._on_print_start(printer_id, data))
+
+        def on_print_complete(data: dict):
+            if self._on_print_complete:
+                self._schedule_async(self._on_print_complete(printer_id, data))
+
+        client = MoonrakerClient(
+            host=printer.ip_address,
+            port=printer.backend_port or 7125,
+            api_key=printer.access_code or None,
+            on_state_change=on_state_change,
+            on_print_start=on_print_start,
+            on_print_complete=on_print_complete,
+        )
+        client.connect()
+        self._clients[printer_id] = client
+        self._models[printer_id] = printer.model
+        self._printer_info[printer_id] = PrinterInfo(printer.name, printer.serial_number)
+
+        # First poll happens in the client thread; give it a moment, as for Bambu.
+        await asyncio.sleep(1)
+        return client.state.connected
+
+    async def test_klipper_connection(self, ip_address: str, port: int | None, api_key: str | None) -> dict:
+        """Probe a Moonraker host without persisting anything."""
+        client = MoonrakerClient(host=ip_address, port=port or 7125, api_key=api_key or None, timeout=5.0)
+        try:
+            info = await asyncio.to_thread(client.server_info)
+            return {"success": True, "klippy_state": info.get("klippy_state")}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+        finally:
+            await asyncio.to_thread(client.disconnect)
+
     def disconnect_printer(self, printer_id: int, timeout: float = 0):
         """Disconnect from a printer."""
         if printer_id in self._clients:
@@ -1040,7 +1093,8 @@ class PrinterManager:
         ``BambuMQTTClient``).
         """
         client = self._clients.get(printer_id)
-        return client._drying_targets if client else None
+        # Only BambuMQTTClient has drying state; Klipper clients report none.
+        return getattr(client, "_drying_targets", None) if client else None
 
     def get_all_statuses(self) -> dict[int, PrinterState]:
         """Get status of all connected printers (checks for stale connections)."""

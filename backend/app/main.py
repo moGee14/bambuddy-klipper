@@ -76,6 +76,7 @@ from backend.app.api.routes import (
     print_queue,
     printer_locations,
     printer_sensor_history,
+    klipper_jobs,
     printers,
     project_labels,
     projects,
@@ -167,6 +168,7 @@ from backend.app.services.print_storage import (
     ftp_probe_paths,
     print_file_reachable_over_ftp,
 )
+from backend.app.services.moonraker import UnsupportedOperation
 from backend.app.services.printer_manager import (
     init_printer_connections,
     parse_plate_id,
@@ -14003,7 +14005,17 @@ async def lifespan(app: FastAPI):
     # when it failed: a later sync from the settings adds the VPs.
     virtual_printer_manager.start_supervisor()
 
+    # Moonraker-compatible endpoints for Klipper printers (slicer-facing side)
+    from backend.app.services.moonraker_gateway.service import klipper_gateway_service
+
+    klipper_gateway_service.configure(async_session, printer_manager)
+    try:
+        await klipper_gateway_service.sync()
+    except Exception as e:
+        logging.warning("Failed to start Klipper gateways: %s", e)
+
     yield
+    await klipper_gateway_service.stop_all()
 
     # Shutdown
     print_scheduler.stop()
@@ -14117,6 +14129,12 @@ def _json_safe(value):
     if isinstance(value, list | tuple):
         return [_json_safe(item) for item in value]
     return value
+
+
+@app.exception_handler(UnsupportedOperation)
+async def _klipper_unsupported_handler(_request, exc: UnsupportedOperation) -> JSONResponse:
+    """A Bambu-only feature was called on a Klipper printer: 501, not a server error."""
+    return JSONResponse(status_code=501, content={"detail": str(exc)})
 
 
 @app.exception_handler(RequestValidationError)
@@ -14633,6 +14651,7 @@ app.include_router(bug_report.router, prefix=app_settings.api_prefix)
 app.include_router(users.router, prefix=app_settings.api_prefix)
 app.include_router(groups.router, prefix=app_settings.api_prefix)
 app.include_router(printers.router, prefix=app_settings.api_prefix)
+app.include_router(klipper_jobs.router, prefix=app_settings.api_prefix)
 app.include_router(printer_locations.router, prefix=app_settings.api_prefix)
 app.include_router(archives.router, prefix=app_settings.api_prefix)
 app.include_router(filaments.router, prefix=app_settings.api_prefix)

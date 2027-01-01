@@ -242,6 +242,7 @@ import { Collapsible } from '../components/Collapsible';
 import { ConnectionDiagnosticModal, DiagnosticChecklist } from '../components/ConnectionDiagnostic';
 import { getColorName, parseFilamentColor, isLightColor } from '../utils/colors';
 import { NumberInput } from '../components/NumberInput';
+import { KlipperJobsPanel } from '../components/KlipperJobsPanel';
 import { getCurrencySymbol } from '../utils/currency';
 import { useUiSettings } from '../hooks/useUiSettings';
 import { isSlicedLibraryFile, mayBeSlicedFileName } from '../utils/libraryFiles';
@@ -9074,6 +9075,9 @@ function PrinterCard({
           </>
         );
       })()}
+      {printer.backend_type === 'klipper' && printer.gateway_mode && printer.gateway_mode !== 'forward' && (
+        <KlipperJobsPanel printer={printer} />
+      )}
     </Card>
   );
 }
@@ -9138,7 +9142,9 @@ export function AddPrinterModal({
     model: '',
     location: '',
     auto_archive: true,
+    backend_type: 'bambu',
   });
+  const isKlipper = form.backend_type === 'klipper';
 
   // Discovery state
   const [discovering, setDiscovering] = useState(false);
@@ -9198,6 +9204,12 @@ export function AddPrinterModal({
 
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    // The connection diagnostic speaks the Bambu protocols; for Klipper the
+    // backend probes Moonraker itself when the printer is created.
+    if (isKlipper) {
+      onAdd({ ...form, serial_number: '', model: undefined });
+      return;
+    }
     setCheckingSave(true);
     try {
       const result = await api.diagnoseConnection({
@@ -9343,7 +9355,8 @@ export function AddPrinterModal({
         <CardContent>
           <h2 className="text-xl font-semibold mb-4">{t('printers.addPrinter')}</h2>
 
-          {/* Discovery Section */}
+          {/* Discovery Section (Bambu only: SSDP / subnet scan finds Bambu printers) */}
+          {!isKlipper && (
           <div className="mb-4 pb-4 border-b border-bambu-dark-tertiary">
             {/* Subnet picker — always visible. The dropdown lists detected
                 interface subnets and a "Custom..." sentinel that reveals
@@ -9470,7 +9483,21 @@ export function AddPrinterModal({
               </p>
             )}
           </div>
+          )}
           <form onSubmit={handleAddSubmit} className="space-y-4">
+            <div>
+              <label className="block text-sm text-bambu-gray mb-1">
+                {t('printers.modal.printerType', { defaultValue: 'Printer type' })}
+              </label>
+              <select
+                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                value={form.backend_type}
+                onChange={(e) => setCheckedFields({ backend_type: e.target.value as 'bambu' | 'klipper' })}
+              >
+                <option value="bambu">Bambu Lab</option>
+                <option value="klipper">Klipper (Moonraker)</option>
+              </select>
+            </div>
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.name')}</label>
               <input
@@ -9494,6 +9521,8 @@ export function AddPrinterModal({
                 placeholder={t('printers.modal.hostPlaceholder')}
               />
             </div>
+            {!isKlipper && (
+            <>
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.serialNumber')}</label>
               <input
@@ -9514,6 +9543,79 @@ export function AddPrinterModal({
                 placeholder={t('printers.modal.fromPrinterSettings')}
               />
             </div>
+            </>
+            )}
+            {isKlipper && (
+            <>
+            <div>
+              <label className="block text-sm text-bambu-gray mb-1">
+                {t('printers.modal.moonrakerPort', { defaultValue: 'Moonraker port (printer)' })}
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                value={form.backend_port ?? ''}
+                onChange={(e) => setForm({ ...form, backend_port: e.target.value ? Number(e.target.value) : undefined })}
+                placeholder="7125"
+              />
+            </div>
+            <div>
+              <label className="block text-sm text-bambu-gray mb-1">
+                {t('printers.modal.moonrakerApiKey', { defaultValue: 'Moonraker API key (optional)' })}
+              </label>
+              <AccessCodeInput
+                value={form.access_code}
+                onChange={(access_code) => setForm({ ...form, access_code })}
+                placeholder={t('printers.modal.moonrakerApiKeyHint', { defaultValue: 'only if Moonraker requires one' })}
+              />
+            </div>
+            <div>
+              <label className="block text-sm text-bambu-gray mb-1">
+                {t('printers.modal.gatewayPort', { defaultValue: 'Slicer endpoint port (on Bambuddy)' })}
+              </label>
+              <input
+                type="number"
+                min={1024}
+                max={65535}
+                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                value={form.gateway_port ?? ''}
+                onChange={(e) => setForm({ ...form, gateway_port: e.target.value ? Number(e.target.value) : undefined })}
+                placeholder="7201"
+              />
+              <p className="mt-1 text-xs text-bambu-gray">
+                {t('printers.modal.gatewayPortHelp', {
+                  defaultValue: 'In OrcaSlicer add a Klipper printer with this Bambuddy host and port as its print host.',
+                })}
+              </p>
+            </div>
+            <div>
+              <label className="block text-sm text-bambu-gray mb-1">
+                {t('printers.modal.gatewayMode', { defaultValue: 'Uploads from the slicer' })}
+              </label>
+              <select
+                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                value={form.gateway_mode ?? 'forward'}
+                onChange={(e) => setForm({ ...form, gateway_mode: e.target.value as 'forward' | 'review' | 'queue' })}
+              >
+                <option value="forward">{t('printers.modal.gatewayModeForward', { defaultValue: 'Send straight to the printer' })}</option>
+                <option value="review">{t('printers.modal.gatewayModeReview', { defaultValue: 'Hold until someone releases the job' })}</option>
+                <option value="queue">{t('printers.modal.gatewayModeQueue', { defaultValue: 'Queue, start when the printer is idle' })}</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-sm text-bambu-gray mb-1">
+                {t('printers.modal.gatewayApiKey', { defaultValue: 'Slicer endpoint API key (optional)' })}
+              </label>
+              <AccessCodeInput
+                value={form.gateway_api_key ?? ''}
+                onChange={(gateway_api_key) => setForm({ ...form, gateway_api_key })}
+                placeholder=""
+              />
+            </div>
+            </>
+            )}
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.modal.modelOptional')}</label>
               <select

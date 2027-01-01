@@ -502,11 +502,26 @@ export interface WLEDConnectionInfo {
   version: string | null;
 }
 
+export interface KlipperJob {
+  id: number;
+  printer_id: number;
+  filename: string;
+  size_bytes: number;
+  print_requested: boolean;
+  // held = waits for release, queued = sent when the printer is ready
+  status: 'held' | 'queued' | 'sending' | 'sent' | 'failed';
+  error: string | null;
+}
+
 export interface Printer {
   id: number;
   name: string;
   serial_number: string;
   ip_address: string;
+  backend_type?: 'bambu' | 'klipper';
+  backend_port?: number | null;
+  gateway_port?: number | null;
+  gateway_mode?: 'forward' | 'review' | 'queue';
   // Optional because the backend only returns access_code when the caller has
   // PRINTERS_UPDATE — Admin / Operator JWTs or auth-disabled mode. Viewers and
   // API keys receive a Printer without this field.
@@ -954,6 +969,14 @@ export interface PrinterCreate {
   serial_number: string;
   ip_address: string;
   access_code: string;
+  // Printer protocol. Klipper printers need no serial number; access_code then holds
+  // the optional Moonraker API key. Defaults to 'bambu' on the backend.
+  backend_type?: 'bambu' | 'klipper';
+  backend_port?: number;
+  // Klipper: port (and optional key) of the Moonraker endpoint Bambuddy offers to slicers.
+  gateway_port?: number;
+  gateway_api_key?: string;
+  gateway_mode?: 'forward' | 'review' | 'queue';
   model?: string;
   location?: string | null;
   auto_archive?: boolean;
@@ -6081,6 +6104,13 @@ export const api = {
     request<void>(`/groups/${id}`, {
       method: 'DELETE',
     }),
+
+  // Klipper gateway jobs (modes review / queue)
+  getKlipperJobs: (printerId: number) => request<KlipperJob[]>(`/klipper-jobs/?printer_id=${printerId}`),
+  releaseKlipperJob: (jobId: number) => request<KlipperJob>(`/klipper-jobs/${jobId}/release`, { method: 'POST' }),
+  deleteKlipperJob: (jobId: number) => request<{ status: string }>(`/klipper-jobs/${jobId}`, { method: 'DELETE' }),
+  confirmKlipperPlateCleared: (printerId: number) =>
+    request<{ status: string }>(`/klipper-jobs/printers/${printerId}/plate-cleared`, { method: 'POST' }),
 
   // Printers
   getPrinters: () => request<Printer[]>('/printers/'),

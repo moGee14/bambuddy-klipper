@@ -679,6 +679,7 @@ async def init_db():
         github_backup,
         group,
         hms_notified_fault,
+        klipper_job,
         kprofile_note,
         library,
         local_preset,
@@ -6362,6 +6363,20 @@ async def _run_migrations(conn):
     float_type = "REAL" if is_sqlite() else "DOUBLE PRECISION"
     await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN print_count INTEGER NOT NULL DEFAULT 0")
     await _safe_execute(conn, f"ALTER TABLE printers ADD COLUMN filament_grams_total {float_type} NOT NULL DEFAULT '0'")
+    # Migration: printer protocol (Klipper/Moonraker support). Existing rows are Bambu printers.
+    await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN backend_type VARCHAR(20) NOT NULL DEFAULT 'bambu'")
+    await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN backend_port INTEGER")
+    await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN gateway_port INTEGER")
+    await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN gateway_api_key VARCHAR(64)")
+    await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN gateway_mode VARCHAR(10) NOT NULL DEFAULT 'forward'")
+    # klipper_jobs is a new table (create_all); this only matters for databases from before plateindex existed
+    await _safe_execute(conn, "ALTER TABLE klipper_jobs ADD COLUMN plateindex VARCHAR(10)")
+    await _safe_execute(
+        conn, "CREATE UNIQUE INDEX IF NOT EXISTS ix_printers_gateway_port ON printers (gateway_port)"
+    )
+    if not is_sqlite():
+        # Moonraker API keys are longer than Bambu's 8-character access codes.
+        await _safe_execute(conn, "ALTER TABLE printers ALTER COLUMN access_code TYPE VARCHAR(64)")
     await _safe_execute(
         conn, "ALTER TABLE printer_maintenance ADD COLUMN last_performed_prints INTEGER NOT NULL DEFAULT 0"
     )
